@@ -203,7 +203,7 @@ CounterUnit counterUnitFromLabel(std::string unit) {
     if (unit == "%" || unit == "percent" || unit == "percentage") return CounterUnit::Percent;
     if (unit == "request" || unit == "requests") return CounterUnit::Requests;
     if (unit == "credit" || unit == "credits") return CounterUnit::Credits;
-    if (unit == "$" || unit == "usd" || unit == "cny" || unit == "currency") return CounterUnit::Currency;
+    if (unit == "$" || unit == "usd" || unit == "eur" || unit == "€" || unit == "cny" || unit == "currency") return CounterUnit::Currency;
     return CounterUnit::Requests;
 }
 
@@ -852,7 +852,15 @@ struct AuthMaterial {
     std::optional<std::int64_t> observedAtMs;
     std::string idToken;
     bool antigravityCli{false};
+    std::string displayName;
 };
+
+std::string loginDisplayName(const AuthMaterial& auth) {
+    if (!auth.displayName.empty()) return auth.displayName;
+    auto name = accountNameFromJwt(auth.idToken);
+    if (name.empty()) name = accountNameFromJwt(auth.token);
+    return name;
+}
 
 std::string jsonEscape(std::string_view value) {
     std::string out;
@@ -871,7 +879,7 @@ std::string packAuthJson(const AuthMaterial& auth, std::string_view priorRefresh
     if (auth.expiresAtMs) json += std::format(",\"expires_at\":{}", *auth.expiresAtMs);
     if (auth.observedAtMs) json += std::format(",\"observed_at\":{}", *auth.observedAtMs);
     if (!priorRefresh.empty()) json += ",\"prior_refresh\":\"" + jsonEscape(priorRefresh) + "\"";
-    json += ",\"id_token\":\"" + jsonEscape(auth.idToken) + "\"}";
+    json += ",\"id_token\":\"" + jsonEscape(auth.idToken) + "\",\"display_name\":\"" + jsonEscape(loginDisplayName(auth)) + "\"}";
     return json;
 }
 
@@ -882,6 +890,7 @@ AuthMaterial parseAuthJson(const std::string& json) {
     auth.refreshToken = jsonString(json, "refreshToken").value_or(jsonString(json, "refresh_token").value_or({}));
     auth.accountId = jsonString(json, "account_id").value_or(jsonString(json, "chatgpt_account_id").value_or({}));
     auth.teamId = jsonString(json, "team_id").value_or(jsonString(json, "teamId").value_or({}));
+    auth.displayName = accountNameFromJson(json);
     if (const auto exp = jsonNumber(json, "expires_at")) {
         auto n = static_cast<std::int64_t>(*exp);
         if (n > 0 && n < 10'000'000'000LL) n *= 1000;
@@ -1054,6 +1063,109 @@ bool antigravityCliTokenPath(const std::wstring& path);
 AuthMaterial loadCliAuth(std::wstring_view id);
 std::optional<std::int64_t> accessTokenExpiryMs(const AuthMaterial& auth);
 
+// Vibe's keyring (jaraco) stores the API key as UTF-16 under the service name when that target's username matches,
+// and under "username@service" when an older entry for someone else already occupies the service name.
+std::optional<std::string> credentialBlobText(const CREDENTIALW& cred) {
+    if (!cred.CredentialBlob || cred.CredentialBlobSize == 0) return std::nullopt;
+    const DWORD size = cred.CredentialBlobSize;
+    if (size % sizeof(wchar_t) == 0) {
+        const auto* chars = reinterpret_cast<const wchar_t*>(cred.CredentialBlob);
+        std::size_t count = size / sizeof(wchar_t);
+        if (count > 0 && chars[0] == L'\uFEFF') { ++chars; --count; }
+        while (count > 0 && chars[count - 1] == L'\0') --count;
+        if (count > 0 && std::find(chars, chars + count, L'\0') == chars + count) {
+            std::string text = utf8(std::wstring(chars, count));
+            if (!text.empty()) return text;
+        }
+    }
+    std::string text(reinterpret_cast<const char*>(cred.CredentialBlob), size);
+    while (!text.empty() && text.back() == '\0') text.pop_back();
+    if (text.empty()) return std::nullopt;
+    return text;
+}
+
+std::optional<std::string> readKeyringService(const wchar_t* service, const wchar_t* username) {
+    PCREDENTIALW cred = nullptr;
+    if (CredReadW(service, CRED_TYPE_GENERIC, 0, &cred) && cred) {
+        const bool userOk = cred->UserName && wcscmp(cred->UserName, username) == 0;
+        auto value = userOk ? credentialBlobText(*cred) : std::optional<std::string>{};
+        CredFree(cred);
+        if (value && !value->empty()) return value;
+    }
+    const std::wstring compound = std::wstring(username) + L"@" + service;
+    cred = nullptr;
+    if (CredReadW(compound.c_str(), CRED_TYPE_GENERIC, 0, &cred) && cred) {
+        auto value = credentialBlobText(*cred);
+        CredFree(cred);
+        if (value && !value->empty()) return value;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> readMistralKeyring() {
+    if (auto key = readKeyringService(L"ai.mistral.vibe", L"MISTRAL_API_KEY")) return key;
+    return readKeyringService(L"vibe", L"MISTRAL_API_KEY");
+}
+
+bool writeServicePassword(const wchar_t* service, const wchar_t* username, std::wstring_view password) {
+    PCREDENTIALW existing = nullptr;
+    if (CredReadW(service, CRED_TYPE_GENERIC, 0, &existing) && existing) {
+        std::wstring oldUser = existing->UserName ? existing->UserName : L"";
+        std::vector<BYTE> raw;
+        if (existing->CredentialBlob && existing->CredentialBlobSize)
+            raw.assign(existing->CredentialBlob, existing->CredentialBlob + existing->CredentialBlobSize);
+        const DWORD persist = existing->Persist ? existing->Persist : CRED_PERSIST_ENTERPRISE;
+        CredFree(existing);
+        std::wstring compound = oldUser + L"@" + service;
+        CREDENTIALW moved{};
+        moved.Type = CRED_TYPE_GENERIC;
+        moved.TargetName = compound.data();
+        moved.UserName = oldUser.empty() ? const_cast<wchar_t*>(username) : oldUser.data();
+        moved.CredentialBlobSize = static_cast<DWORD>(raw.size());
+        moved.CredentialBlob = raw.empty() ? nullptr : raw.data();
+        moved.Persist = persist;
+        moved.Comment = const_cast<wchar_t*>(L"Stored using python-keyring");
+        if (!CredWriteW(&moved, 0)) return false;
+    }
+    std::wstring blob(password);
+    CREDENTIALW cred{};
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = const_cast<wchar_t*>(service);
+    cred.UserName = const_cast<wchar_t*>(username);
+    cred.CredentialBlobSize = static_cast<DWORD>(blob.size() * sizeof(wchar_t));
+    cred.CredentialBlob = blob.empty() ? nullptr : reinterpret_cast<LPBYTE>(blob.data());
+    cred.Persist = CRED_PERSIST_ENTERPRISE;
+    cred.Comment = const_cast<wchar_t*>(L"Stored using python-keyring");
+    const BOOL ok = CredWriteW(&cred, 0);
+    SecureZeroMemory(blob.data(), blob.size() * sizeof(wchar_t));
+    return ok == TRUE;
+}
+
+bool writeMistralKeyring(std::string_view key) {
+    if (key.empty()) return false;
+    const std::wstring password = wide(key);
+    const bool current = writeServicePassword(L"ai.mistral.vibe", L"MISTRAL_API_KEY", password);
+    const bool legacy = writeServicePassword(L"vibe", L"MISTRAL_API_KEY", password);
+    return current && legacy;
+}
+
+// Vibe reads the keyring before ~/.vibe/.env when the shell variable is unset, so a differing keyring wins.
+void preferMistralKeyring(std::vector<TokenRecord>& records) {
+    auto key = readMistralKeyring();
+    if (!key || key->empty()) return;
+    const bool differs = std::ranges::any_of(records, [&](const TokenRecord& record) {
+        return !record.accessToken.empty() && record.accessToken != *key;
+    });
+    if (records.empty() || differs) {
+        for (auto& record : records) SecureZeroMemory(record.accessToken.data(), record.accessToken.size());
+        records.clear();
+        TokenRecord keyring;
+        keyring.accessToken = *key;
+        records.push_back(std::move(keyring));
+    }
+    SecureZeroMemory(key->data(), key->size());
+}
+
 // Background sync only imports. A CLI login the user made is never overwritten from here: CLI files are written
 // only to pass on a refresh of the file's own token (propagateRefreshToCli) or after an explicit sign-in or account
 // selection (applyAccountToCli). Writing a "newer looking" stored copy is how a stale session replaced fresh logins.
@@ -1080,6 +1192,18 @@ void syncProviderTokens(std::wstring_view id) {
         if (!best || (agy && !bestIsAgy) || pickLatestValidToken(*best, record, nowMs) == TokenPick::Right) {
             best = std::move(record);
             bestIsAgy = agy;
+        }
+    }
+    if (id == L"mistral") {
+        if (auto key = readMistralKeyring()) {
+            TokenRecord keyring;
+            keyring.accessToken = std::move(*key);
+            if (tokenRecordUsable(keyring, nowMs) && (!best || best->accessToken != keyring.accessToken)) {
+                if (best) SecureZeroMemory(best->accessToken.data(), best->accessToken.size());
+                best = std::move(keyring);
+            } else {
+                SecureZeroMemory(keyring.accessToken.data(), keyring.accessToken.size());
+            }
         }
     }
     if (!best) return;
@@ -1111,9 +1235,43 @@ void propagateRefreshToCli(std::wstring_view id, const std::string& consumedRefr
     }
 }
 
+// A Vibe install (its ~/.vibe folder exists) with no MISTRAL_API_KEY in .env has no login to replace, so give it the
+// stored key. Otherwise a key that reached HypeLimits by paste or the Windows keyring never reaches WSL's vibe.
+void shareMistralKeyWithSignedOutVibe() {
+    if (!backgroundSyncAllowed(L"mistral") || !cliTokenSyncEnabled()) return;
+    auto auth = loadStoredAuth(L"mistral");
+    if (auth.token.empty()) return;
+    // Windows Vibe reads its keyring first, so a key there means the Windows CLI is already signed in.
+    auto keyring = readMistralKeyring();
+    const bool windowsSignedIn = keyring.has_value();
+    if (keyring) SecureZeroMemory(keyring->data(), keyring->size());
+    const std::wstring windowsPath = cliSyncPath(L"mistral");
+    for (const auto& path : tokenSyncWritePaths(L"mistral")) {
+        if (windowsSignedIn && path == windowsPath) continue;
+        const auto slash = path.find_last_of(L'\\');
+        if (slash == std::wstring::npos) continue;
+        const DWORD dir = GetFileAttributesW(path.substr(0, slash).c_str());
+        if (dir == INVALID_FILE_ATTRIBUTES || (dir & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        auto body = readUtf8File(path);
+        if (!body && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        std::string existing = body.value_or("");
+        auto record = parseCliTokenRecord(CliCredentialFormat::VibeEnv, existing);
+        if (record.accessToken.empty()) {
+            auto merged = mergeCliCredentialJson(CliCredentialFormat::VibeEnv, existing, recordFromAuth(auth));
+            writeUtf8FileAtomic(path, merged);
+            SecureZeroMemory(merged.data(), merged.size());
+        }
+        SecureZeroMemory(record.accessToken.data(), record.accessToken.size());
+        SecureZeroMemory(existing.data(), existing.size());
+        if (body) SecureZeroMemory(body->data(), body->size());
+    }
+    SecureZeroMemory(auth.token.data(), auth.token.size());
+}
+
 void syncAllProviderTokens() {
     if (!cliTokenSyncEnabled()) return;
-    for (const wchar_t* id : {L"anthropic", L"openai", L"xai", L"antigravity", L"moonshot"}) syncProviderTokens(id);
+    for (const wchar_t* id : {L"anthropic", L"openai", L"xai", L"antigravity", L"moonshot", L"mistral"}) syncProviderTokens(id);
+    shareMistralKeyWithSignedOutVibe();
 }
 
 bool antigravityCliTokenPath(const std::wstring& path) {
@@ -1136,6 +1294,7 @@ AuthMaterial loadCliAuth(std::wstring_view id) {
         }
         records.push_back(std::move(record));
     }
+    if (id == L"mistral") preferMistralKeyring(records);
     // The Gemini CLI file can outlive its useful login. agy's own token file is the Antigravity session.
     if (!agyRecords.empty()) {
         AuthMaterial auth = authFromRecord(agyRecords[pickLatestValidTokenIndex(agyRecords, nowMs)]);
@@ -1254,6 +1413,9 @@ HttpResponse httpsRequest(const HttpRequest& spec) {
         DWORD disable = WINHTTP_DISABLE_REDIRECTS;
         WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
     }
+    // Decline an optional client certificate. console.mistral.ai asks for one, and WinHTTP
+    // otherwise aborts with ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED before any response.
+    if (request) WinHttpSetOption(request, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0);
     std::wstring headers;
     if (!spec.token.empty()) headers += L"Authorization: Bearer " + wide(spec.token) + L"\r\n";
     headers += spec.extraHeaders;
@@ -1383,6 +1545,8 @@ void applyTokenResponse(AuthMaterial& auth, const std::string& json) {
     auth.observedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     if (auth.accountId.empty()) auth.accountId = chatgptAccountIdFromJwt(auth.token);
     if (auth.accountId.empty()) auth.accountId = chatgptAccountIdFromJwt(auth.idToken);
+    const auto name = accountNameFromJson(json);
+    if (!name.empty()) auth.displayName = name;
 }
 
 std::wstring kimiIdentityHeaders() {
@@ -1412,49 +1576,24 @@ struct AntigravityOAuthClient {
     std::string secret;
 };
 
-bool googleOauthChar(unsigned char ch) {
-    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '-' || ch == '_';
-}
-
 // The desktop client id and secret ship inside the agy binary. Keep them out of the repo.
+// The scan itself lives in the core library so a secret packed against the next string is tested.
 std::vector<AntigravityOAuthClient> clientsFromAgyBinary(const std::wstring& path) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
-    constexpr std::string_view kSecretMarker = "generateContentGOCSPX-";
-    constexpr std::string_view kClientSuffix = ".apps.googleusercontent.com";
+    // Keep a tail so a client id or secret that straddles a read is seen on the next pass.
+    // The tail must be declared before the lambda that captures it: MSVC rejects a use before the local exists.
     std::string window;
-    const auto markerAt = [&](std::size_t i, std::string_view marker) {
-        return i + marker.size() <= window.size() && std::string_view(window).substr(i, marker.size()) == marker;
-    };
-    std::string secret;
-    std::vector<std::string> ids;
+    AntigravityBinaryScan found;
     char buffer[64 * 1024];
-    auto scan = [&](bool final) {
-        const std::size_t limit = final || window.size() <= 200 ? window.size() : window.size() - 200;
-        for (std::size_t i = 0; i < limit; ++i) {
-            if (secret.empty() && i + kSecretMarker.size() + 28 <= window.size() && markerAt(i, kSecretMarker)) {
-                const auto start = i + kSecretMarker.size();
-                const bool shaped = std::all_of(window.begin() + static_cast<std::ptrdiff_t>(start),
-                                                 window.begin() + static_cast<std::ptrdiff_t>(start + 28),
-                                                 [](char ch) { return googleOauthChar(static_cast<unsigned char>(ch)); });
-                const bool ended = start + 28 == window.size() || !googleOauthChar(static_cast<unsigned char>(window[start + 28]));
-                if (shaped && ended) secret = "GOCSPX-" + window.substr(start, 28);
-            }
-            if (markerAt(i, kClientSuffix)) {
-                std::size_t begin = i;
-                while (begin > 0 && googleOauthChar(static_cast<unsigned char>(window[begin - 1]))) --begin;
-                const auto body = std::string_view(window).substr(begin, i - begin);
-                const auto hyphen = body.rfind('-');
-                if (hyphen == std::string_view::npos || hyphen < 6) continue;
-                std::size_t project = hyphen;
-                while (project > 0 && window[begin + project - 1] >= '0' && window[begin + project - 1] <= '9') --project;
-                if (hyphen - project < 6 || body.size() < hyphen + 9) continue;
-                const auto id = std::string(body.substr(project)) + std::string(kClientSuffix);
-                if (std::ranges::find(ids, id) == ids.end()) ids.push_back(id);
-            }
+    const auto scan = [&](bool final) {
+        scanAntigravityBinary(window, found);
+        if (!final && window.size() > 200) {
+            const auto drop = window.size() - 200;
+            SecureZeroMemory(window.data(), drop);
+            window.erase(0, drop);
         }
-        if (limit > 0) window.erase(0, limit);
     };
     DWORD read = 0;
     while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
@@ -1463,9 +1602,11 @@ std::vector<AntigravityOAuthClient> clientsFromAgyBinary(const std::wstring& pat
     }
     CloseHandle(file);
     scan(true);
-    if (secret.empty()) return {};
+    SecureZeroMemory(window.data(), window.size());
+    if (found.secret.empty()) return {};
     std::vector<AntigravityOAuthClient> clients;
-    for (const auto& id : ids) clients.push_back({id, secret});
+    for (const auto& id : found.clientIds) clients.push_back({id, found.secret});
+    SecureZeroMemory(found.secret.data(), found.secret.size());
     return clients;
 }
 
@@ -1574,11 +1715,12 @@ bool refreshOAuth(std::wstring_view credentialId, AuthMaterial& auth) {
 }
 
 bool providerHasSubscriptionOAuth(std::wstring_view id) {
-    return id == L"anthropic" || id == L"openai" || id == L"xai" || id == L"antigravity" || id == L"moonshot";
+    return id == L"anthropic" || id == L"openai" || id == L"xai" || id == L"antigravity" || id == L"moonshot" || id == L"mistral";
 }
 
+// Mistral sign-in returns a long-lived API key. It cannot be repeated unattended, so silent re-auth stays off.
 bool providerHasOfficialReauth(std::wstring_view id) {
-    return providerHasSubscriptionOAuth(id);
+    return id == L"anthropic" || id == L"openai" || id == L"xai" || id == L"antigravity" || id == L"moonshot";
 }
 
 void markOfficialLogin(std::wstring_view id, bool official) {
@@ -1821,36 +1963,139 @@ bool runGrokOAuth(HWND parent, AuthMaterial& auth) {
     return waitForDeviceApproval(parent, wide(*userCode), wide(verify.value_or("https://auth.x.ai/oauth2/device")), poll, auth);
 }
 
+constexpr char kGoogleClientId[] = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+constexpr char kGoogleScopes[] =
+    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+
+void sendLoopbackPage(SOCKET client, int status, std::string_view message) {
+    const std::string page = std::format(
+        "<!doctype html><meta charset=\"utf-8\"><title>HypeLimits</title>"
+        "<body style=\"font-family:Segoe UI,sans-serif;margin:3em\"><p>{}</p></body>", message);
+    const std::string response = std::format(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+        status, status == 200 ? "OK" : "Not Found", page.size(), page);
+    send(client, response.data(), static_cast<int>(response.size()), 0);
+}
+
+// Gemini CLI's installed-app login: browser PKCE with a redirect to a one-shot listener on 127.0.0.1.
 bool runGoogleOAuth(HWND parent, AuthMaterial& auth) {
     auto secret = loadGoogleClientSecret();
     if (secret.empty()) return false;
-    const std::string startBody = "client_id=" + urlEncode("681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com") +
-                                  "&scope=" + urlEncode("https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile");
-    const auto started = httpsPost(L"oauth2.googleapis.com", L"/device/code", startBody,
-                                   L"Content-Type: application/x-www-form-urlencoded\r\n");
-    const auto device = jsonString(started.body, "device_code");
-    const auto userCode = jsonString(started.body, "user_code");
-    auto verify = jsonString(started.body, "verification_url");
-    if (!verify) verify = jsonString(started.body, "verification_uri");
-    if (started.status != 200 || !device || !userCode) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         SecureZeroMemory(secret.data(), secret.size());
         return false;
     }
-    DevicePoll poll;
-    poll.host = L"oauth2.googleapis.com";
-    poll.path = L"/token";
-    poll.body = "grant_type=" + urlEncode("urn:ietf:params:oauth:grant-type:device_code") +
-                "&device_code=" + urlEncode(*device) +
-                "&client_id=" + urlEncode("681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com") +
-                "&client_secret=" + urlEncode(secret);
-    SecureZeroMemory(secret.data(), secret.size());
-    if (const auto interval = jsonNumber(started.body, "interval")) poll.intervalMs = std::max(1000, static_cast<int>(*interval * 1000.0));
-    poll.complete = [](const HttpResponse& response, AuthMaterial& out) {
-        if (response.status != 200 || !jsonString(response.body, "access_token")) return false;
-        applyTokenResponse(out, response.body);
-        return true;
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int addrLen = sizeof(addr);
+    BOOL exclusive = TRUE;
+    if (listener != INVALID_SOCKET)
+        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    if (listener == INVALID_SOCKET || bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(listener, 4) != 0 || getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+        if (listener != INVALID_SOCKET) closesocket(listener);
+        WSACleanup();
+        SecureZeroMemory(secret.data(), secret.size());
+        return false;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(listener, FIONBIO, &nonBlocking);
+
+    const std::string verifier = randomUrlToken(32);
+    const std::string challenge = sha256Url(verifier);
+    const std::string expectedState = randomUrlToken(32);
+    const std::string redirect = std::format("http://127.0.0.1:{}/oauth2callback", ntohs(addr.sin_port));
+    const std::string url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + urlEncode(kGoogleClientId) +
+                            "&redirect_uri=" + urlEncode(redirect) + "&response_type=code&scope=" + urlEncode(kGoogleScopes) +
+                            "&access_type=offline&prompt=consent&code_challenge=" + challenge +
+                            "&code_challenge_method=S256&state=" + expectedState;
+
+    struct State {
+        SOCKET listener;
+        std::string expectedState;
+        std::string code;
+        bool done{false};
+        bool failed{false};
+    } state{listener, expectedState, {}, false, false};
+
+    ShellExecuteW(parent, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring content = L"A browser window opened for Google sign-in.\n\nChoose your Google account and allow access there. "
+                                 L"This window closes when the browser returns to HypeLimits.";
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = parent;
+    cfg.dwFlags = TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    cfg.pszWindowTitle = kAppName;
+    cfg.pszMainInstruction = L"Sign in with Google";
+    cfg.pszContent = content.c_str();
+    cfg.lpCallbackData = reinterpret_cast<LONG_PTR>(&state);
+    cfg.pfCallback = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM, LONG_PTR data) -> HRESULT {
+        auto* state = reinterpret_cast<State*>(data);
+        if (msg == TDN_TIMER && !state->done) {
+            for (int i = 0; i < 4 && !state->done; ++i) {
+                SOCKET client = accept(state->listener, nullptr, nullptr);
+                if (client == INVALID_SOCKET) break;
+                u_long blocking = 0;
+                ioctlsocket(client, FIONBIO, &blocking);
+                DWORD timeout = 2000;
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+                std::string request;
+                char buffer[2048];
+                while (request.size() < 16384 && request.find("\r\n") == std::string::npos) {
+                    const int got = recv(client, buffer, sizeof(buffer), 0);
+                    if (got <= 0) break;
+                    request.append(buffer, static_cast<std::size_t>(got));
+                }
+                auto callback = parseLoopbackCallback(request, "/oauth2callback");
+                SecureZeroMemory(request.data(), request.size());
+                if (!callback || callback->state != state->expectedState) {
+                    sendLoopbackPage(client, 404, "Not found.");
+                } else if (!callback->error.empty() || callback->code.empty()) {
+                    sendLoopbackPage(client, 200, "Google sign-in was not completed. You can close this tab.");
+                    state->failed = true;
+                    state->done = true;
+                } else {
+                    sendLoopbackPage(client, 200, "Signed in to HypeLimits. You can close this tab.");
+                    state->code = std::move(callback->code);
+                    state->done = true;
+                }
+                if (callback) SecureZeroMemory(callback->code.data(), callback->code.size());
+                shutdown(client, SD_SEND);
+                closesocket(client);
+            }
+            if (state->done || wParam >= 10 * 60 * 1000) {
+                state->done = true;
+                SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+            }
+        }
+        if (msg == TDN_BUTTON_CLICKED && wParam == IDCANCEL) state->done = true;
+        return S_OK;
     };
-    return waitForDeviceApproval(parent, wide(*userCode), wide(verify.value_or("https://www.google.com/device")), poll, auth);
+    TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
+    closesocket(listener);
+    WSACleanup();
+
+    bool ok = false;
+    if (!state.failed && !state.code.empty()) {
+        std::string body = "grant_type=authorization_code&code=" + urlEncode(state.code) +
+                           "&redirect_uri=" + urlEncode(redirect) + "&client_id=" + urlEncode(kGoogleClientId) +
+                           "&client_secret=" + urlEncode(secret) + "&code_verifier=" + urlEncode(verifier);
+        auto response = httpsPost(L"oauth2.googleapis.com", L"/token", body, L"Content-Type: application/x-www-form-urlencoded\r\n");
+        SecureZeroMemory(body.data(), body.size());
+        if (response.status == 200 && jsonString(response.body, "access_token")) {
+            applyTokenResponse(auth, response.body);
+            ok = !auth.token.empty();
+        }
+        SecureZeroMemory(response.body.data(), response.body.size());
+    }
+    SecureZeroMemory(state.code.data(), state.code.size());
+    SecureZeroMemory(secret.data(), secret.size());
+    return ok;
 }
 
 bool startKimiDevice(DevicePoll& poll, std::wstring& userCode, std::wstring& verifyUrl) {
@@ -1886,12 +2131,125 @@ bool runKimiOAuth(HWND parent, AuthMaterial& auth) {
     return waitForDeviceApproval(parent, userCode, verifyUrl, poll, auth);
 }
 
+bool consoleMistralUrl(std::string_view url, std::wstring& path) {
+    constexpr std::string_view prefix = "https://console.mistral.ai";
+    if (!url.starts_with(prefix)) return false;
+    const auto rest = url.substr(prefix.size());
+    if (!rest.empty() && rest.front() != '/') return false;
+    path = wide(rest.empty() ? std::string_view{"/"} : rest);
+    return !path.empty();
+}
+
+bool mistralProcessIdOk(std::string_view id) {
+    if (id.empty() || id.size() > 200) return false;
+    return std::ranges::all_of(id, [](unsigned char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    });
+}
+
+// Vibe's browser PKCE. The poll is a GET on the absolute poll URL, and the exchange returns an API key.
+bool runMistralSignIn(HWND parent, AuthMaterial& auth) {
+    const std::string verifier = randomUrlToken(32);
+    const std::string challenge = sha256Url(verifier);
+    if (challenge.empty()) return false;
+    const std::string startBody = std::format("{{\"code_challenge\":\"{}\",\"code_challenge_method\":\"S256\"}}", challenge);
+    const auto started = httpsPost(L"console.mistral.ai", L"/api/vibe/sign-in", startBody, L"Content-Type: application/json\r\n");
+    const auto processId = jsonString(started.body, "process_id");
+    const auto signInUrl = jsonString(started.body, "sign_in_url");
+    const auto pollUrl = jsonString(started.body, "poll_url");
+    std::wstring signInPath;
+    std::wstring pollPath;
+    if (started.status != 200 || !processId || !mistralProcessIdOk(*processId) || !signInUrl || !pollUrl
+        || !consoleMistralUrl(*signInUrl, signInPath) || !consoleMistralUrl(*pollUrl, pollPath)) {
+        return false;
+    }
+    struct State {
+        std::wstring pollPath;
+        std::wstring exchangePath;
+        std::string verifier;
+        AuthMaterial* auth;
+        DWORD lastPoll{0};
+        int failures{0};
+        bool done{false};
+        bool ok{false};
+    } state{pollPath, L"/api/vibe/sign-in/" + wide(*processId) + L"/exchange", verifier, &auth, 0, 0, false, false};
+
+    ShellExecuteW(parent, L"open", wide(*signInUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring content = L"A browser window opened for Mistral sign-in.\n\nFinish signing in there. This window closes when the API key is ready.";
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = parent;
+    cfg.dwFlags = TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    cfg.pszWindowTitle = kAppName;
+    cfg.pszMainInstruction = L"Sign in with Mistral";
+    cfg.pszContent = content.c_str();
+    cfg.lpCallbackData = reinterpret_cast<LONG_PTR>(&state);
+    cfg.pfCallback = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM, LONG_PTR data) -> HRESULT {
+        auto* state = reinterpret_cast<State*>(data);
+        if (msg == TDN_TIMER && !state->done) {
+            if (state->lastPoll == 0 || wParam - state->lastPoll >= 3000) {
+                state->lastPoll = static_cast<DWORD>(wParam);
+                const auto response = httpsGet(L"console.mistral.ai", state->pollPath, {});
+                if (response.status == 410) {
+                    state->done = true;
+                    SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                } else if (response.status != 200) {
+                    if (++state->failures >= 3) {
+                        state->done = true;
+                        SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                    }
+                } else {
+                    state->failures = 0;
+                    const auto status = jsonString(response.body, "status").value_or("");
+                    if (status == "pending") {
+                        // Keep waiting. Vibe polls again after three seconds.
+                    } else if (status == "completed") {
+                        const auto exchange = jsonString(response.body, "exchange_token");
+                        if (!exchange) {
+                            state->done = true;
+                            SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                        } else {
+                            std::string body = std::format("{{\"exchange_token\":\"{}\",\"code_verifier\":\"{}\"}}",
+                                                           jsonEscape(*exchange), jsonEscape(state->verifier));
+                            auto exchanged = httpsPost(L"console.mistral.ai", state->exchangePath, body, L"Content-Type: application/json\r\n");
+                            auto key = jsonString(exchanged.body, "api_key");
+                            SecureZeroMemory(exchanged.body.data(), exchanged.body.size());
+                            SecureZeroMemory(body.data(), body.size());
+                            if (exchanged.status == 200 && key && !key->empty()) {
+                                state->auth->token = *key;
+                                SecureZeroMemory(key->data(), key->size());
+                                state->ok = true;
+                            }
+                            state->done = true;
+                            SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                        }
+                    } else {
+                        state->done = true;
+                        SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                    }
+                }
+            }
+            if (wParam >= 300000) {
+                state->done = true;
+                SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
+            }
+        }
+        if (msg == TDN_BUTTON_CLICKED && wParam == IDCANCEL) state->done = true;
+        return S_OK;
+    };
+    TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
+    SecureZeroMemory(state.verifier.data(), state.verifier.size());
+    return state.ok && !auth.token.empty();
+}
+
 bool runSubscriptionOAuth(HWND parent, std::wstring_view id, AuthMaterial& auth) {
     if (id == L"anthropic") return runClaudeOAuth(parent, auth);
     if (id == L"openai") return runCodexOAuth(parent, auth);
     if (id == L"xai") return runGrokOAuth(parent, auth);
     if (id == L"antigravity") return runGoogleOAuth(parent, auth);
     if (id == L"moonshot") return runKimiOAuth(parent, auth);
+    if (id == L"mistral") return runMistralSignIn(parent, auth);
     return false;
 }
 
@@ -2054,9 +2412,12 @@ void applyWindow(ProviderSnapshot& snapshot, MetricKind kind, const UsageWindow&
     metric->capacity = window.capacity;
     metric->remaining = std::max(0.0, window.capacity - window.used);
     metric->unit = window.unit;
+    metric->currency = window.currency;
+    metric->payAsYouGo = window.payAsYouGo;
     metric->resetAt = window.resetAt;
     metric->observedAt = now;
     metric->diagnostic.clear();
+    if (window.payAsYouGo) metric->diagnostic = "Pay-as-you-go covers usage past this included allowance.";
     metric->drawingDown = usageDrewDownSince(previous, *metric);
     if (metric->drawingDown) metric->lastDrawdownAt = now;
 }
@@ -2188,6 +2549,7 @@ bool accessTokenNeedsRefresh(const AuthMaterial& auth) {
 struct ClaudeProfile {
     std::string account;
     std::string organization;
+    std::string displayName;
 };
 
 // Lookups are cached per access token so a rejected slot does not re-query every poll.
@@ -2209,6 +2571,7 @@ ClaudeProfile claudeProfile(const AuthMaterial& auth, DWORD* status = nullptr) {
     if (account == std::string::npos) return {};
     ClaudeProfile profile;
     profile.account = jsonString(response.body, "uuid", account).value_or(std::string{});
+    profile.displayName = accountNameFromJson(response.body);
     if (const auto organization = response.body.find("\"organization\""); organization != std::string::npos) {
         profile.organization = jsonString(response.body, "uuid", organization).value_or(std::string{});
     }
@@ -2216,6 +2579,36 @@ ClaudeProfile claudeProfile(const AuthMaterial& auth, DWORD* status = nullptr) {
     if (cache.size() > 64) cache.clear();
     cache[key] = profile;
     return profile;
+}
+
+struct MistralIdentity {
+    DWORD status{0};
+    std::string id;
+    std::string displayName;
+};
+
+// Successful profiles are cached per access token. A failure is not, so a later poll can still learn the name.
+MistralIdentity fetchMistralIdentity(const AuthMaterial& auth) {
+    if (auth.token.empty()) return {};
+    static std::map<std::size_t, MistralIdentity> cache;
+    static std::mutex cacheMutex;
+    const std::size_t key = std::hash<std::string>{}(auth.token);
+    {
+        std::lock_guard lock(cacheMutex);
+        if (const auto found = cache.find(key); found != cache.end()) return found->second;
+    }
+    const auto response = httpsGet(L"api.mistral.ai", L"/v1/users/me", auth.token);
+    MistralIdentity identity;
+    identity.status = response.status;
+    if (response.status != 200) return identity;
+    if (const auto parsed = parseMistralUser(response.body)) {
+        identity.id = parsed->id;
+        identity.displayName = parsed->displayName;
+    }
+    std::lock_guard lock(cacheMutex);
+    if (cache.size() > 64) cache.clear();
+    cache[key] = identity;
+    return identity;
 }
 
 // Stable account identity: the account id a token carries (Codex), else the Claude profile account uuid.
@@ -2234,9 +2627,31 @@ std::wstring slotOrganizationSetting(std::wstring_view id, DWORD slot) {
     return accountSettingFor(id, slot) + L".Organization";
 }
 
+std::wstring slotNameSetting(std::wstring_view id, DWORD slot) {
+    return accountSettingFor(id, slot) + L".DisplayName";
+}
+
+void rememberSlotName(std::wstring_view id, DWORD slot, std::string_view name) {
+    if (name.empty()) return;
+    const auto setting = slotNameSetting(id, slot);
+    const auto label = wide(name);
+    if (readString(setting.c_str()) != label) writeString(setting.c_str(), label);
+}
+
+std::wstring accountLabel(std::wstring_view id, DWORD slot) {
+    const auto name = readString(slotNameSetting(id, slot).c_str());
+    return name.empty() ? L"Account " + std::to_wstring(slot + 1) : name;
+}
+
 // Claude also keeps the slot's organization so its local logs stay matched after the
 // CLI's own config and backups stop naming that account.
 void rememberSlotIdentity(std::wstring_view id, DWORD slot, const AuthMaterial& auth) {
+    auto name = loginDisplayName(auth);
+    if (id == L"anthropic") {
+        const auto profileName = claudeProfile(auth).displayName;
+        if (!profileName.empty()) name = profileName;
+    }
+    rememberSlotName(id, slot, name);
     const bool haveIdentity = !readString(slotIdentitySetting(id, slot).c_str()).empty();
     const bool haveOrganization = id != L"anthropic" || !readString(slotOrganizationSetting(id, slot).c_str()).empty();
     if (haveIdentity && haveOrganization) return;
@@ -2274,6 +2689,8 @@ bool cliLoginMatchesSlot(std::wstring_view id, DWORD slot, const AuthMaterial& c
 // identity and earlier-token fingerprints describe someone else and would let the two accounts overwrite each other.
 void bindSelectedSlotToLogin(std::wstring_view id, const AuthMaterial& auth) {
     const DWORD slot = activeAccount(id);
+    deleteSetting(slotNameSetting(id, slot).c_str());
+    rememberSlotName(id, slot, loginDisplayName(auth));
     const std::string identity = credentialIdentity(id, auth);
     const std::string recorded = utf8(readString(slotIdentitySetting(id, slot).c_str()));
     if (identity.empty() || identity == recorded) return;
@@ -2305,6 +2722,17 @@ std::vector<AuthMaterial> usableCliLogins(std::wstring_view id, const AuthMateri
         }
         login.antigravityCli = id == L"antigravity" && antigravityCliTokenPath(path);
         logins.push_back(std::move(login));
+    }
+    if (id == L"mistral") {
+        if (auto key = readMistralKeyring()) {
+            const bool duplicate = *key == current.token || std::ranges::any_of(logins, [&](const AuthMaterial& seen) { return seen.token == *key; });
+            if (!key->empty() && !duplicate) {
+                AuthMaterial login;
+                login.token = *key;
+                logins.push_back(std::move(login));
+            }
+            SecureZeroMemory(key->data(), key->size());
+        }
     }
     std::ranges::stable_sort(logins, [](const AuthMaterial& left, const AuthMaterial& right) {
         return left.expiresAtMs.value_or(0) > right.expiresAtMs.value_or(0);
@@ -2524,6 +2952,36 @@ void queryProviderUsage(std::wstring_view id, const AuthMaterial& auth, Provider
             if (mergeHttpUsage(snapshot, models, parseAntigravityModels(models.body), now, threshold, barFull, lastStatus, lastError, modelsRejected)) gotData = true;
         }
         authenticationRejected = !gotData && (assistRejected || modelsRejected);
+    } else if (id == L"mistral") {
+        // 401 rejects the key. 403/404 on the budget means this member has no allowance to see, not that the key is bad,
+        // unless /v1/users/me rejects it too. There is no prepaid balance and no admin usage API.
+        auto budget = httpsGet(L"api.mistral.ai", L"/v1/billing/budget", auth.token);
+        lastStatus = budget.status;
+        lastError = budget.error;
+        if (budget.status == 429) noteRateLimited(snapshot, budget.retryAfter);
+        const auto parsed = budget.status == 200 ? parseMistralBudget(budget.body) : std::nullopt;
+        if (budget.status == 429) {
+            // A rate limit is not a verdict on the key, and it must not turn into another request.
+        } else {
+        const auto profile = fetchMistralIdentity(auth);
+        if (budget.status == 200 && parsed) {
+            applyUsage(snapshot, *parsed, now, threshold, barFull);
+            gotData = true;
+        } else if (budget.status == 200) {
+            lastError = "The billing response was not a usage object.";
+        } else if (budget.status == 401) {
+            authenticationRejected = profile.status != 200;
+            if (profile.status == 200) gotData = true;
+        } else if (budget.status == 403 || budget.status == 404) {
+            if (profile.status == 200) gotData = true;
+            else if (profile.status == 401) authenticationRejected = true;
+            else {
+                lastStatus = profile.status >= 400 ? profile.status : 0;
+                if (lastStatus == 403 || lastStatus == 404 || lastStatus == 0)
+                    lastError = "The billing allowance is not available for this account.";
+            }
+        }
+        }
     }
     settleRateLimit(snapshot, gotData, now);
 }
@@ -2554,6 +3012,7 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
     const std::wstring providerStorage = slotMarker == std::wstring_view::npos
         ? std::wstring(credentialId) : std::wstring(credentialId.substr(0, slotMarker));
     const std::wstring_view id = providerStorage;
+    rememberSlotName(id, credentialSlot(credentialId, id), loginDisplayName(auth));
     bool refreshed = false;
     bool adoptedLogin = false;
     if (accessTokenNeedsRefresh(auth) && slotMarker == std::wstring_view::npos && adoptNewerCliToken(id, auth)) {
@@ -2577,7 +3036,8 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
     // only 401 counts, since a token without the profile scope gets 403 and still works.
     if (id == L"anthropic" && !authenticationRejected && !gotData && (usageRateLimited || lastStatus == 429)) {
         DWORD profileStatus = 0;
-        claudeProfile(auth, &profileStatus);
+        const auto profile = claudeProfile(auth, &profileStatus);
+        rememberSlotName(id, credentialSlot(credentialId, id), profile.displayName);
         authenticationRejected = profileStatus == 401;
     }
     if (authenticationRejected && !refreshed && slotMarker == std::wstring_view::npos && adoptNewerCliToken(id, auth)) {
@@ -2616,6 +3076,14 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
         }
     }
     const DWORD slot = credentialSlot(credentialId, id);
+    if (id == L"mistral" && !authenticationRejected) {
+        const auto profile = fetchMistralIdentity(auth);
+        const std::string previousName = auth.displayName;
+        const std::string previousId = auth.accountId;
+        if (!profile.id.empty()) auth.accountId = profile.id;
+        if (!profile.displayName.empty()) auth.displayName = profile.displayName;
+        if (auth.displayName != previousName || auth.accountId != previousId) saveAuth(credentialId, auth);
+    }
     if (authenticationRejected && readDword((accountSettingFor(id, slot) + L".UseOfficialCli").c_str(), 1) != 0) {
         // The saved login is dead. Recover from any live CLI login for the same account, e.g. Claude Code in WSL.
         for (auto& login : usableCliLogins(id, auth)) {
@@ -2656,6 +3124,22 @@ std::wstring kindName(MetricKind kind) {
     return wide(metricKindName(kind));
 }
 
+std::wstring metricTitle(std::wstring_view providerId, MetricKind kind) {
+    if (providerId == L"mistral") {
+        if (kind == MetricKind::Weekly) return L"Vibe";
+        if (kind == MetricKind::Session) return L"API";
+    }
+    return kindName(kind);
+}
+
+const wchar_t* monitorBarLabel(std::wstring_view providerId, MetricKind kind) {
+    if (providerId == L"mistral") {
+        if (kind == MetricKind::Weekly) return L"Vibe";
+        if (kind == MetricKind::Session) return L"API";
+    }
+    return kind == MetricKind::Session ? L"S" : kind == MetricKind::Weekly ? L"W" : L"$";
+}
+
 std::wstring stateName(MetricState state) {
     return wide(metricStateName(state));
 }
@@ -2686,7 +3170,7 @@ COLORREF remainingColor(double remaining, double activity = 0.0) {
 }
 
 std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snapshot, const Metric& metric, DWORD slot) {
-    std::wstring text = provider.definition.name + L" — Account " + std::to_wstring(slot + 1) + L" — " + kindName(metric.kind) + L"\r\n";
+    std::wstring text = provider.definition.name + L" — " + accountLabel(provider.definition.id, slot) + L" — " + metricTitle(provider.definition.id, metric.kind) + L"\r\n";
     if (metric.used && metric.capacity) {
         text += std::format(L"{:.0f} / {:.0f} {} used\r\n", *metric.used, *metric.capacity, wide(metric.unit));
     }
@@ -2937,6 +3421,7 @@ std::vector<DWORD> listAccountSlots(std::wstring_view id) {
         for (DWORD slot = 0; slot < count; ++slot) {
             auto auth = loadStoredAuth(accountKey(id, slot));
             const bool exists = !auth.token.empty() || !auth.refreshToken.empty();
+            if (exists) rememberSlotName(id, slot, loginDisplayName(auth));
             SecureZeroMemory(auth.token.data(), auth.token.size());
             SecureZeroMemory(auth.refreshToken.data(), auth.refreshToken.size());
             if (exists) slots.push_back(slot);
@@ -2946,8 +3431,14 @@ std::vector<DWORD> listAccountSlots(std::wstring_view id) {
     return slots;
 }
 
-// Only credit has a currency; a plan window's unit is saved with it ("%", "requests", "credits").
+void restoredMetricDiagnostic(Metric& metric) {
+    metric.diagnostic = "Showing the last successful value while a refresh is pending.";
+    if (metric.payAsYouGo) metric.diagnostic += " Pay-as-you-go covers usage past this included allowance.";
+}
+
+// Credit stores a currency code. A plan window stores its own unit ("%", "requests", "credits", or a currency symbol).
 void restoreMetricUnit(Metric& metric, const std::wstring& prefix) {
+    metric.payAsYouGo = readDword((prefix + L".Payg").c_str(), 0) != 0;
     if (metric.kind == MetricKind::ApiCredit) {
         metric.currency = readDword((prefix + L".Currency").c_str(), 1) == 2 ? "CNY " : "$";
         metric.unit = metric.currency;
@@ -2956,6 +3447,7 @@ void restoreMetricUnit(Metric& metric, const std::wstring& prefix) {
     metric.currency.clear();
     const auto unit = utf8(readString((prefix + L".Unit").c_str()));
     metric.unit = unit.empty() ? "%" : unit;
+    if (metric.unit != "%" && metric.unit != "requests" && metric.unit != "credits") metric.currency = metric.unit;
 }
 
 void restoreAccountSnapshot(ProviderSnapshot& snapshot, std::wstring_view id, DWORD slot) {
@@ -2979,7 +3471,7 @@ void restoreAccountSnapshot(ProviderSnapshot& snapshot, std::wstring_view id, DW
             metric.lastDrawdownAt = TimePoint{std::chrono::seconds{*drawdown}};
         }
         restoreMetricUnit(metric, prefix);
-        metric.diagnostic = "Showing the last successful value while a refresh is pending.";
+        restoredMetricDiagnostic(metric);
         restored = true;
     }
     if (restored) {
@@ -3023,7 +3515,7 @@ std::vector<MonitorAccount> monitorRowsFor(const Provider& provider) {
 
 std::wstring monitorRowLabel(const Provider& provider, const MonitorAccount& account, const ProviderSnapshot& snapshot) {
     std::wstring label = provider.definition.name;
-    if (provider.monitorAccounts.size() > 1) label += L" " + std::to_wstring(account.slot + 1);
+    if (provider.monitorAccounts.size() > 1) label += L" — " + accountLabel(provider.definition.id, account.slot);
     if (providerAuthenticationFailed(snapshot)) {
         label += L"  ·  Sign in";
     } else if (std::ranges::any_of(snapshot.metrics, [](const Metric& metric) {
@@ -3048,6 +3540,9 @@ void App::createProviders() {
         {L"deepseek", L"DeepSeek", L"https://platform.deepseek.com/",
          L"A DeepSeek API key fetches prepaid balance from /user/balance. DeepSeek does not publish session or weekly allowances.",
          {MetricKind::ApiCredit}},
+        {L"mistral", L"Mistral", L"https://console.mistral.ai/",
+         L"Connect with Vibe's browser sign-in or paste a Mistral API key. Monthly Vibe Code and API allowances come from /v1/billing/budget. The key is the same one Vibe stores for the CLI.",
+         {MetricKind::Session, MetricKind::Weekly}},
         {L"xai", L"xAI Grok", L"https://console.x.ai/",
          L"A Grok CLI login fetches SuperGrok usage from cli-chat-proxy billing. A Management API key fetches prepaid API credit.",
          {MetricKind::Session, MetricKind::Weekly, MetricKind::ApiCredit}},
@@ -3091,11 +3586,11 @@ void App::createProviders() {
                     metric.lastDrawdownAt = TimePoint{std::chrono::seconds{*drawdown}};
                 }
                 restoreMetricUnit(metric, prefix);
+                restoredMetricDiagnostic(metric);
                 if (metric.kind == MetricKind::ApiCredit) {
                     metric.lowBalanceThreshold = readDword((L"Provider." + provider.definition.id + L".ThresholdCents").c_str(), 1000) / 100.0;
                     metric.barFullAmount = readDword((L"Provider." + provider.definition.id + L".CreditBarFullCents").c_str(), 10000) / 100.0;
                 }
-                metric.diagnostic = "Showing the last successful value while a refresh is pending.";
                 restored = true;
             }
             if (restored) {
@@ -3174,7 +3669,7 @@ bool App::initialize(HINSTANCE instance) {
     if (!readDword(L"TokenSyncAsked", 0)) {
         const int answer = MessageBoxW(optionsWindow_,
             L"Keep the tokens in your terminal synced with HypeLimits?\n\n"
-            L"If you choose Yes, HypeLimits will use the latest valid sign-in from either this app or the official CLI configs (Claude Code, Codex, Grok, Antigravity/Gemini, Kimi) and write that token to both, so you sign in less often.\n\n"
+            L"If you choose Yes, HypeLimits will use the latest valid sign-in from either this app or the official CLI configs (Claude Code, Codex, Grok, Antigravity/Gemini, Kimi, Vibe) and write that token to both, so you sign in less often.\n\n"
             L"You can change this later in Options. Secrets stay out of HypeLimits logs.",
             L"Sync terminal tokens with HypeLimits?", MB_ICONQUESTION | MB_YESNO);
         writeDword(L"TokenSyncEnabled", answer == IDYES ? 1 : 0);
@@ -3443,9 +3938,9 @@ void App::updateOptions() {
     const bool canEdit = !refreshing_ && !signInInProgress_ && !autoReauthBusy_;
     for (HWND control : {login_, addAccount_, accounts_, disconnect_}) EnableWindow(control, canEdit);
     Button_SetCheck(rotateAccounts_, readDword((L"Provider." + provider.definition.id + L".RotateAccounts").c_str(), 0) ? BST_CHECKED : BST_UNCHECKED);
-    std::wstring text = L"Selected credential: Account " + std::to_wstring(activeAccount(provider.definition.id) + 1) + L"\r\n";
+    std::wstring text = L"Selected credential: " + accountLabel(provider.definition.id, activeAccount(provider.definition.id)) + L"\r\n";
     for (const auto& metric : provider.snapshot.metrics) {
-        text += kindName(metric.kind) + L": " + stateName(metric.state) + L"\r\n";
+        text += metricTitle(provider.definition.id, metric.kind) + L": " + stateName(metric.state) + L"\r\n";
         if (metric.used) text += std::format(L"  Used: {:.0f} {}\r\n", *metric.used, wide(metric.unit));
         if (metric.capacity) text += std::format(L"  Capacity: {:.0f} {}\r\n", *metric.capacity, wide(metric.unit));
         if (metric.remaining) text += std::format(L"  Remaining: {}{:.2f}\r\n", wide(metric.currency), *metric.remaining);
@@ -3724,10 +4219,11 @@ void App::renderMonitorBitmap() {
         for (const auto& metric : account.snapshot.metrics) {
             if (!metric.visibleOnMonitor() || !metric.remainingFraction()) continue;
             drewBar = true;
-            const wchar_t* label = metric.kind == MetricKind::Session ? L"S" : metric.kind == MetricKind::Weekly ? L"W" : L"$";
-            RECT labelRect = scaled({12, y - 3, 28, y + 12});
+            const wchar_t* label = monitorBarLabel(provider.definition.id, metric.kind);
+            const bool wideLabel = provider.definition.id == L"mistral";
+            RECT labelRect = scaled({12, y - 3, wideLabel ? 58 : 28, y + 12});
             DrawTextW(mem, label, -1, &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
-            RECT bar = scaled({30, y, logicalWidth_ - 12, y + 6});
+            RECT bar = scaled({wideLabel ? 62 : 30, y, logicalWidth_ - 12, y + 6});
             HBRUSH track = CreateSolidBrush(flashing ? kResetRowTrack : (authFailed ? kAuthRowTrack : shade(lerpColor(RGB(46, 48, 56), RGB(78, 82, 94), activity))));
             FillRect(mem, &bar, track);
             DeleteObject(track);
@@ -4202,6 +4698,13 @@ bool applyAccountToCli(std::wstring_view id, const AuthMaterial& auth) {
         }
         break;
     }
+    if (ok && id == L"mistral" && !writeMistralKeyring(auth.token)) {
+        ok = false;
+        for (std::size_t j = 0; j < paths.size(); ++j) {
+            if (backups[j]) writeUtf8FileAtomic(paths[j], *backups[j]);
+            else DeleteFileW(paths[j].c_str());
+        }
+    }
     for (auto& body : backups) if (body) SecureZeroMemory(body->data(), body->size());
     return ok;
 }
@@ -4258,7 +4761,9 @@ void App::showAccountMenu(std::size_t index, POINT screen) {
         SecureZeroMemory(auth.token.data(), auth.token.size());
         SecureZeroMemory(auth.refreshToken.data(), auth.refreshToken.size());
         if (!exists) continue;
-        auto label = L"Account " + std::to_wstring(slot + 1);
+        auto label = accountLabel(id, slot);
+        // Native menus treat ampersands as keyboard accelerators.
+        for (std::size_t at = 0; (at = label.find(L'&', at)) != std::wstring::npos; at += 2) label.insert(at, 1, L'&');
         AppendMenuW(menu, MF_STRING | (slot == activeAccount(id) ? MF_CHECKED : 0) | (busy ? MF_GRAYED : 0), 1000 + slot, label.c_str());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -4316,7 +4821,7 @@ bool App::rotateAccounts() {
                 return metric.state == MetricState::Current && metric.observedAt.has_value();
             }) && std::ranges::all_of(provider.snapshot.metrics, [](const Metric& metric) {
                 return metric.state == MetricState::Unsupported ||
-                    (metric.state == MetricState::Current && ((metric.remaining && *metric.remaining > 0) ||
+                    (metric.state == MetricState::Current && (metric.payAsYouGo || (metric.remaining && *metric.remaining > 0) ||
                     (metric.capacity && metric.used && *metric.capacity > *metric.used)));
             });
             if (recovered) deleteSetting((accountSetting(id) + L".ExhaustedUntil").c_str());
@@ -4357,6 +4862,7 @@ void App::connectProvider() {
     SecureZeroMemory(cliProbe.token.data(), cliProbe.token.size());
     SecureZeroMemory(cliProbe.refreshToken.data(), cliProbe.refreshToken.size());
     const bool canOAuth = providerHasSubscriptionOAuth(provider.definition.id);
+    const bool mistral = provider.definition.id == L"mistral";
     HWND parent = dialogParent();
 
     TASKDIALOG_BUTTON buttons[3]{};
@@ -4366,11 +4872,15 @@ void App::connectProvider() {
     constexpr int kUseCli = 102;
     if (canOAuth) {
         buttons[buttonCount].nButtonID = kSignIn;
-        buttons[buttonCount].pszButtonText = L"Sign in with subscription\nUses the same session and weekly usage as the provider's own app";
+        buttons[buttonCount].pszButtonText = mistral
+            ? L"Sign in with subscription\nOpens Vibe's browser sign-in and stores the API key it returns"
+            : L"Sign in with subscription\nUses the same session and weekly usage as the provider's own app";
         ++buttonCount;
     }
     buttons[buttonCount].nButtonID = kPaste;
-    buttons[buttonCount].pszButtonText = canOAuth
+    buttons[buttonCount].pszButtonText = mistral
+        ? L"Paste a token or API key\nThe same Mistral API key Vibe stores for the CLI"
+        : canOAuth
         ? L"Paste a token or API key\nPrepaid API credit, or a token copied from the official CLI"
         : L"Paste API key\nThis provider uses a platform API key for balance";
     ++buttonCount;
@@ -4388,7 +4898,9 @@ void App::connectProvider() {
     cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     cfg.pszWindowTitle = kAppName;
     cfg.pszMainInstruction = heading.c_str();
-    cfg.pszContent = L"Subscription sign-in fetches plan session/weekly allowances. A platform API key fetches prepaid credit only. When adding an account, choose the intended account on the provider's sign-in page.";
+    cfg.pszContent = mistral
+        ? L"Sign in with Vibe or paste a Mistral API key. Both read the monthly Vibe Code and API allowances from api.mistral.ai/v1/billing/budget. There is no prepaid balance. When adding an account, choose the intended account on the sign-in page."
+        : L"Subscription sign-in fetches plan session/weekly allowances. A platform API key fetches prepaid credit only. When adding an account, choose the intended account on the provider's sign-in page.";
     cfg.cButtons = static_cast<UINT>(buttonCount);
     cfg.pButtons = buttons;
     cfg.nDefaultButton = buttons[0].nButtonID;
@@ -4405,8 +4917,8 @@ void App::connectProvider() {
             if (owner) {
                 SecureZeroMemory(cli.token.data(), cli.token.size());
                 SecureZeroMemory(cli.refreshToken.data(), cli.refreshToken.size());
-                MessageBoxW(parent, (L"The " + provider.definition.name + L" CLI login on this PC is already saved as Account "
-                    + std::to_wstring(*owner + 1) + L". Select that account instead, or sign in to a different account in the CLI first.").c_str(),
+                MessageBoxW(parent, (L"The " + provider.definition.name + L" CLI login on this PC is already saved as "
+                    + accountLabel(provider.definition.id, *owner) + L". Select that account instead, or sign in to a different account in the CLI first.").c_str(),
                     kAppName, MB_ICONWARNING);
                 return;
             }
@@ -4491,6 +5003,7 @@ void App::connectProvider() {
             // A pasted credential may be any account, so the slot learns its identity again from the next good poll.
             deleteSetting((accountSetting(provider.definition.id) + L".Identity").c_str());
             deleteSetting((accountSetting(provider.definition.id) + L".Organization").c_str());
+            deleteSetting(slotNameSetting(provider.definition.id, activeAccount(provider.definition.id)).c_str());
             clearSelectedRateLimit(provider);
             if (selectedProvider_ < autoReauthTried_.size()) autoReauthTried_[selectedProvider_] = 0;
             provider.connected = true;
@@ -4621,7 +5134,7 @@ void App::updateTrayIcon() {
         const auto found = std::find_if(providers_.begin(), providers_.end(), [&](const Provider& p) { return p.snapshot.id == aggregate.providerId; });
         if (found != providers_.end()) {
             std::wstring usage = std::format(L"{} — {:.0f}% {} remaining", found->definition.name,
-                *aggregate.remainingFraction * 100.0, kindName(aggregate.kind));
+                *aggregate.remainingFraction * 100.0, metricTitle(found->definition.id, aggregate.kind));
             if (aggregate.resetAt) usage += L", resets " + formatTime(aggregate.resetAt);
             tooltip = signIn.empty() ? usage : tooltip + L" · " + usage;
         }
@@ -4687,7 +5200,7 @@ ActivityLayout App::layoutActivity() const {
                 slot = slot * 10 + static_cast<unsigned long>(character - '0');
             }
             layout.providerLabel += L" ";
-            layout.providerLabel += numeric ? std::to_wstring(slot + 1) : wide(activityFocus_.accountId);
+            layout.providerLabel += numeric ? accountLabel(wide(activityFocus_.providerId), slot) : wide(activityFocus_.accountId);
         }
     }
     const int weeks = std::max(1, static_cast<int>(layout.calendar.weeks.size()));
@@ -5382,10 +5895,11 @@ LRESULT App::onOptions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 deleteSetting((prefix + L".ExhaustedUntil").c_str());
                 deleteSetting((prefix + L".Identity").c_str());
                 deleteSetting((prefix + L".Organization").c_str());
+                deleteSetting((prefix + L".DisplayName").c_str());
                 clearSelectedRateLimit(providers_[selectedProvider_]);
                 providers_[selectedProvider_].snapshot.rateLimitStreak = 0;
                 for (const auto& metric : providers_[selectedProvider_].snapshot.metrics) {
-                    for (const auto* field : {L"UsedMicros", L"CapacityMicros", L"RemainingMicros", L"ObservedUnix", L"ResetUnix", L"Currency", L"DrawdownUnix", L"Unit"})
+                    for (const auto* field : {L"UsedMicros", L"CapacityMicros", L"RemainingMicros", L"ObservedUnix", L"ResetUnix", L"Currency", L"DrawdownUnix", L"Unit", L"Payg"})
                         deleteSetting((prefix + L"." + std::to_wstring(static_cast<int>(metric.kind)) + L"." + field).c_str());
                 }
                 deleteSetting((prefix + L".BalanceMicros").c_str());
@@ -5596,7 +6110,7 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 const std::wstring prefix = accountSettingFor(provider.definition.id, result.slot) + L"." + std::to_wstring(static_cast<int>(metric.kind));
                 // The provider no longer reports this limit, so an old value must not come back after a restart.
                 if (metric.state == MetricState::Unsupported) {
-                    for (const auto* field : {L"UsedMicros", L"CapacityMicros", L"RemainingMicros", L"ObservedUnix", L"ResetUnix", L"Currency", L"DrawdownUnix", L"Unit"})
+                    for (const auto* field : {L"UsedMicros", L"CapacityMicros", L"RemainingMicros", L"ObservedUnix", L"ResetUnix", L"Currency", L"DrawdownUnix", L"Unit", L"Payg"})
                         deleteSetting((prefix + L"." + field).c_str());
                     continue;
                 }
@@ -5615,6 +6129,7 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 }
                 writeString((prefix + L".Unit").c_str(), wide(metric.unit));
                 writeDword((prefix + L".Currency").c_str(), metric.currency == "CNY " ? 2 : 1);
+                writeDword((prefix + L".Payg").c_str(), metric.payAsYouGo ? 1 : 0);
             }
         }
         std::vector<TokenObservation> observations;

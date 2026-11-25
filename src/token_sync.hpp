@@ -14,7 +14,8 @@ enum class CliCredentialFormat {
     CodexTokens,
     GrokAuth,
     GeminiOauth,
-    KimiCredentials
+    KimiCredentials,
+    VibeEnv
 };
 
 struct TokenRecord {
@@ -59,6 +60,25 @@ enum class CliTargetAction { Keep, Write, AdoptIfSameAccount };
 [[nodiscard]] TokenRecord parseCliTokenRecord(CliCredentialFormat format, std::string_view json);
 // ChatGPT account id carried in an OpenAI access or id token's JWT payload; empty when absent.
 [[nodiscard]] std::string chatgptAccountIdFromJwt(std::string_view token);
+// Human-readable login label from account/profile JSON or JWT claims. Never uses IDs or tokens as labels.
+[[nodiscard]] std::string accountNameFromJson(std::string_view json);
+[[nodiscard]] std::string accountNameFromJwt(std::string_view token);
 [[nodiscard]] std::string mergeCliCredentialJson(CliCredentialFormat format, std::string_view existingJson, const TokenRecord& winner);
+
+// One Google OAuth client embedded in the agy binary. The secret is not stored in this repo.
+struct AntigravityBinaryClient {
+    std::string id;
+    std::string secret;
+};
+
+// Accumulates a scan across windows. A client secret is "GOCSPX-" plus 28 characters, and the
+// next rodata string may be packed against it, so a following letter does not reject the secret.
+struct AntigravityBinaryScan {
+    std::string secret;
+    std::vector<std::string> clientIds;
+};
+
+void scanAntigravityBinary(std::string_view bytes, AntigravityBinaryScan& found);
+[[nodiscard]] std::vector<AntigravityBinaryClient> antigravityClientsInBinary(std::string_view bytes);
 
 } // namespace hypelimits

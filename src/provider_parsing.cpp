@@ -128,6 +128,98 @@ std::optional<UsageWindow> windowFromObject(std::string_view json, std::size_t s
     return percentWindow(*used, reset);
 }
 
+bool boolAt(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const auto keyAt = json.find(needle);
+    if (keyAt == std::string_view::npos) return false;
+    auto at = json.find(':', keyAt + needle.size());
+    if (at == std::string_view::npos) return false;
+    ++at;
+    while (at < json.size() && (json[at] == ' ' || json[at] == '\t' || json[at] == '\r' || json[at] == '\n')) ++at;
+    if (!json.substr(at).starts_with("true")) return false;
+    if (at + 4 >= json.size()) return true;
+    const char next = json[at + 4];
+    return next == ',' || next == '}' || next == ' ' || next == '\n' || next == '\r' || next == '\t';
+}
+
+// A string field of the outermost object. Nested objects, including an organization name, are skipped.
+std::optional<std::string> topLevelString(std::string_view json, std::string_view key) {
+    std::size_t i = 0;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= json.size() || json[i] != '{') return std::nullopt;
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (; i < json.size(); ++i) {
+        const char ch = json[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (ch == '\\') escaped = true;
+            else if (ch == '"') inString = false;
+            continue;
+        }
+        if (ch == '"') {
+            bool esc = false;
+            std::size_t end = std::string_view::npos;
+            for (std::size_t j = i + 1; j < json.size(); ++j) {
+                if (esc) { esc = false; continue; }
+                if (json[j] == '\\') { esc = true; continue; }
+                if (json[j] == '"') { end = j; break; }
+            }
+            if (end == std::string_view::npos) return std::nullopt;
+            std::size_t previous = i;
+            while (previous > 0 && (json[previous - 1] == ' ' || json[previous - 1] == '\t' || json[previous - 1] == '\r' || json[previous - 1] == '\n')) --previous;
+            const bool keyPosition = previous > 0 && (json[previous - 1] == '{' || json[previous - 1] == ',');
+            if (depth == 1 && keyPosition && json.substr(i + 1, end - i - 1) == key) {
+                std::size_t k = end + 1;
+                while (k < json.size() && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' || json[k] == '\n')) ++k;
+                if (k < json.size() && json[k] == ':') {
+                    ++k;
+                    while (k < json.size() && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' || json[k] == '\n')) ++k;
+                    if (k < json.size() && json[k] == '"') {
+                        bool valueEsc = false;
+                        for (std::size_t j = k + 1; j < json.size(); ++j) {
+                            if (valueEsc) { valueEsc = false; continue; }
+                            if (json[j] == '\\') { valueEsc = true; continue; }
+                            if (json[j] == '"') return std::string(json.substr(k + 1, j - k - 1));
+                        }
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        if (ch == '{' || ch == '[') ++depth;
+        else if ((ch == '}' || ch == ']') && depth > 0) --depth;
+    }
+    return std::nullopt;
+}
+
+std::string mistralCurrency(std::string code) {
+    for (char& ch : code) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (code == "EUR") return "€";
+    if (code == "USD") return "$";
+    return code;
+}
+
+// One monthly currency allowance. A missing or non-positive initial budget is not an allowance.
+std::optional<UsageWindow> mistralBudgetWindow(std::string_view object) {
+    if (object.empty()) return std::nullopt;
+    const auto percentage = numberAt(object, "usage_percentage", 0);
+    const auto initial = numberAt(object, "initial_budget", 0);
+    if (!percentage || !initial || *initial <= 0.0) return std::nullopt;
+    UsageWindow window;
+    window.capacity = *initial;
+    window.used = *initial * std::max(0.0, *percentage) / 100.0;
+    window.currency = mistralCurrency(stringAt(object, "currency", 0));
+    window.unit = window.currency;
+    window.resetAt = parseTimestamp(stringAt(object, "reset_at", 0));
+    window.payAsYouGo = boolAt(object, "payg_enabled");
+    return window;
+}
+
 } // namespace
 
 std::optional<std::string> jsonString(std::string_view json, std::string_view key, std::size_t start) {
@@ -138,6 +230,57 @@ std::optional<std::string> jsonString(std::string_view json, std::string_view ke
 
 std::optional<double> jsonNumber(std::string_view json, std::string_view key, std::size_t start) {
     return numberAt(json, key, start);
+}
+
+std::optional<LoopbackCallback> parseLoopbackCallback(std::string_view request, std::string_view path) {
+    if (!request.starts_with("GET ")) return std::nullopt;
+    request.remove_prefix(4);
+    const auto space = request.find(' ');
+    const auto target = request.substr(0, space);
+    const auto question = target.find('?');
+    if (target.substr(0, question) != path) return std::nullopt;
+    if (question == std::string_view::npos) return std::nullopt;
+    const auto decode = [](std::string_view raw) -> std::optional<std::string> {
+        std::string out;
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '+') {
+                out.push_back(' ');
+            } else if (raw[i] == '%') {
+                if (i + 2 >= raw.size()) return std::nullopt;
+                int value = 0;
+                for (std::size_t j = i + 1; j <= i + 2; ++j) {
+                    const char ch = raw[j];
+                    value <<= 4;
+                    if (ch >= '0' && ch <= '9') value |= ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') value |= ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') value |= ch - 'A' + 10;
+                    else return std::nullopt;
+                }
+                out.push_back(static_cast<char>(value));
+                i += 2;
+            } else {
+                out.push_back(raw[i]);
+            }
+        }
+        return out;
+    };
+    LoopbackCallback result;
+    auto query = target.substr(question + 1);
+    while (!query.empty()) {
+        const auto amp = query.find('&');
+        const auto pair = query.substr(0, amp);
+        query = amp == std::string_view::npos ? std::string_view{} : query.substr(amp + 1);
+        const auto eq = pair.find('=');
+        if (eq == std::string_view::npos) continue;
+        auto value = decode(pair.substr(eq + 1));
+        if (!value) return std::nullopt;
+        const auto key = pair.substr(0, eq);
+        if (key == "code") result.code = std::move(*value);
+        else if (key == "state") result.state = std::move(*value);
+        else if (key == "error") result.error = std::move(*value);
+    }
+    if (result.code.empty() && result.error.empty()) return std::nullopt;
+    return result;
 }
 
 std::optional<std::chrono::seconds> parseRetryAfter(std::string_view value) {
@@ -212,6 +355,32 @@ std::optional<BalanceValue> parseDeepSeekBalance(std::string_view json) {
         ++position;
     }
     return fallback;
+}
+
+std::optional<ProviderUsage> parseMistralBudget(std::string_view json) {
+    const auto start = json.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos || json[start] != '{') return std::nullopt;
+    ProviderUsage usage;
+    if (const auto key = json.find("\"vibe_budget\""); key != std::string_view::npos) {
+        if (const auto window = mistralBudgetWindow(objectAt(json, key))) usage.weekly = *window;
+    }
+    if (const auto key = json.find("\"api_budget\""); key != std::string_view::npos) {
+        if (const auto window = mistralBudgetWindow(objectAt(json, key))) usage.session = *window;
+    }
+    return usage;
+}
+
+std::optional<MistralAccount> parseMistralUser(std::string_view json) {
+    const auto start = json.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos || json[start] != '{') return std::nullopt;
+    MistralAccount account;
+    account.id = topLevelString(json, "id").value_or("");
+    const auto first = topLevelString(json, "first_name").value_or("");
+    const auto last = topLevelString(json, "last_name").value_or("");
+    if (!first.empty() && !last.empty()) account.displayName = first + " " + last;
+    else if (!first.empty()) account.displayName = first;
+    else account.displayName = topLevelString(json, "email").value_or("");
+    return account;
 }
 
 std::optional<BalanceValue> parseXaiPrepaidBalance(std::string_view json) {

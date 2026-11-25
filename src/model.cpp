@@ -15,6 +15,8 @@ std::optional<TimePoint> exhaustedUntil(const ProviderSnapshot& provider, TimePo
     });
     for (const auto& metric : provider.metrics) {
         if (metric.kind == MetricKind::ApiCredit && planWindow) continue;
+        // Pay-as-you-go still serves the key after the included allowance is spent.
+        if (metric.payAsYouGo) continue;
         if (metric.state != MetricState::Current || !metric.observedAt || *metric.observedAt > now ||
             now - *metric.observedAt > std::chrono::minutes(15)) continue;
         const bool empty = (metric.remaining && *metric.remaining <= 0) ||
@@ -194,7 +196,9 @@ bool providerRateLimited(const ProviderSnapshot& provider, TimePoint now) {
 }
 
 std::chrono::seconds rateLimitDelay(std::optional<std::chrono::seconds> retryAfter, unsigned int streak) {
-    const std::chrono::seconds floor = std::min(std::chrono::seconds{300} * (1LL << std::min(streak, 4U)), std::chrono::seconds{3600});
+    // Shift the duration's own rep. A bare 1LL becomes a different duration type where seconds uses long.
+    const auto factor = std::chrono::seconds::rep{1} << std::min(streak, 4U);
+    const std::chrono::seconds floor = std::min(std::chrono::seconds{300} * factor, std::chrono::seconds{3600});
     return std::max(retryAfter.value_or(std::chrono::seconds{0}), floor);
 }
 

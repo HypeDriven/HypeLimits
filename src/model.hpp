@@ -32,6 +32,8 @@ struct Metric {
     // Set when a saved credential is rejected, so the monitor can show sign-in
     // even if this allowance has no last numeric value.
     bool announceAuthentication{false};
+    // Included allowance that keeps working, billed, after it reaches zero. Not exhaustion.
+    bool payAsYouGo{false};
 
     [[nodiscard]] std::optional<double> remainingFraction() const;
     [[nodiscard]] std::optional<double> alertRemainingFraction() const;

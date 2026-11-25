@@ -1060,6 +1060,19 @@ int main() {
         check(!exhaustedUntil(plan, stampedAt), "empty prepaid credit does not exhaust an account with plan allowance");
         plan.metrics = {spent};
         check(exhaustedUntil(plan, stampedAt).has_value(), "empty credit exhausts a credit-only account");
+        Metric payg = session;
+        payg.kind = MetricKind::Weekly;
+        payg.used = 300.0;
+        payg.capacity = 300.0;
+        payg.remaining = 0.0;
+        payg.payAsYouGo = true;
+        plan.metrics = {payg};
+        check(!exhaustedUntil(plan, stampedAt), "pay-as-you-go keeps serving after the included allowance is spent");
+        Metric apiSpent = payg;
+        apiSpent.kind = MetricKind::Session;
+        apiSpent.payAsYouGo = false;
+        plan.metrics = {payg, apiSpent};
+        check(exhaustedUntil(plan, stampedAt).has_value(), "a spent allowance without pay-as-you-go still rotates");
 
         ProviderSnapshot old;
         Metric past = session;
@@ -1115,6 +1128,33 @@ int main() {
     check(deepseek && deepseek->amount == 7.25 && deepseek->currency == "$",
           "DeepSeek sanitized balance fixture prefers USD");
     check(!parseDeepSeekBalance(R"({"error":"redacted"})"), "malformed balance response is rejected");
+
+    const auto mistral = parseMistralBudget(R"({"vibe_budget":{"usage_percentage":42.5,"initial_budget":300.0,"currency":"EUR","reset_at":"2026-11-01T00:00:00Z","payg_enabled":false},"api_budget":{"usage_percentage":3.0,"initial_budget":50.0,"currency":"EUR","reset_at":"2026-11-01T00:00:00Z","payg_enabled":true}})");
+    check(mistral && mistral->weekly && std::abs(mistral->weekly->used - 127.5) < 0.001 && mistral->weekly->capacity == 300.0
+              && mistral->weekly->unit == "€" && mistral->weekly->currency == "€" && !mistral->weekly->payAsYouGo
+              && mistral->weekly->resetAt == parseTimestamp("2026-11-01T00:00:00Z"),
+          "Mistral Vibe budget is the monthly euro allowance");
+    check(mistral && mistral->session && std::abs(mistral->session->used - 1.5) < 0.001 && mistral->session->capacity == 50.0
+              && mistral->session->payAsYouGo,
+          "Mistral API budget keeps its own pay-as-you-go flag");
+    const auto mistralPartial = parseMistralBudget(R"({"decoy":{"usage_percentage":99,"initial_budget":10,"currency":"USD"},"vibe_budget":{"usage_percentage":10,"initial_budget":100,"currency":"EUR"},"api_budget":{"usage_percentage":1,"initial_budget":0,"currency":"EUR"}})");
+    check(mistralPartial && mistralPartial->weekly && mistralPartial->weekly->used == 10.0 && mistralPartial->weekly->unit == "€"
+              && !mistralPartial->session,
+          "a zero or neighbouring budget is not an allowance");
+    const auto mistralOver = parseMistralBudget(R"({"vibe_budget":{"usage_percentage":130,"initial_budget":300,"currency":"USD","payg_enabled":true},"api_budget":{"usage_percentage":-5,"initial_budget":40,"currency":"GBP"}})");
+    check(mistralOver && mistralOver->weekly && mistralOver->weekly->used == 390.0 && mistralOver->weekly->unit == "$" && mistralOver->weekly->payAsYouGo
+              && mistralOver->session && mistralOver->session->used == 0.0 && mistralOver->session->unit == "GBP",
+          "Mistral usage past 100 percent is kept and a negative percent is clamped");
+    const auto mistralEmpty = parseMistralBudget(R"({"vibe_budget":null,"api_budget":null})");
+    check(mistralEmpty && !mistralEmpty->weekly && !mistralEmpty->session, "a budget object with no allowance is empty, not an error");
+    check(!parseMistralBudget("[]") && !parseMistralBudget("null") && !parseMistralBudget(""), "a non-object billing body is rejected");
+    const auto mistralUser = parseMistralUser(R"({"id":"user-1","email":"ada@example.com","first_name":"Ada","last_name":"Lovelace","organization":{"id":"org-1","name":"Acme"},"workspace":{"id":"ws-1","name":"Lab"}})");
+    check(mistralUser && mistralUser->id == "user-1" && mistralUser->displayName == "Ada Lovelace",
+          "Mistral account name is the person, not the organization");
+    const auto mistralEmail = parseMistralUser(R"({"organization":{"name":"Acme","id":"org-1"},"id":"user-2","email":"ada@example.com"})");
+    check(mistralEmail && mistralEmail->id == "user-2" && mistralEmail->displayName == "ada@example.com",
+          "Mistral falls back to email and still ignores the organization id");
+    check(!parseMistralUser("[]"), "a non-object profile is rejected");
 
     const auto claude = parseClaudeUsage(R"({"five_hour":{"utilization":35.0,"resets_at":"2026-02-06T22:00:00Z"},"seven_day":{"utilization":14.0,"resets_at":"2026-02-12T20:00:00Z"},"extra_usage":{"is_enabled":true,"monthly_limit":100000,"used_credits":2500.0}})");
     check(claude && claude->session && std::abs(claude->session->used - 35.0) < 0.001, "Claude session utilization parses");
@@ -1191,6 +1231,15 @@ int main() {
     check(extractAuthorizationCode("ABCDEFGH1234#state-value").value_or("") == "ABCDEFGH1234",
           "Claude code#state paste form is extracted");
     check(!extractAuthorizationCode("no-code-here"), "text without an authorization code is rejected");
+    {
+        const auto cb = parseLoopbackCallback("GET /oauth2callback?state=abc&code=4%2F0Ab_x-y&scope=email HTTP/1.1\r\nHost: x", "/oauth2callback");
+        check(cb && cb->code == "4/0Ab_x-y" && cb->state == "abc" && cb->error.empty(), "loopback callback decodes code and state");
+        const auto denied = parseLoopbackCallback("GET /oauth2callback?error=access_denied&state=abc HTTP/1.1", "/oauth2callback");
+        check(denied && denied->error == "access_denied" && denied->code.empty(), "loopback callback reports a denied consent");
+        check(!parseLoopbackCallback("GET /favicon.ico HTTP/1.1", "/oauth2callback"), "loopback ignores other paths");
+        check(!parseLoopbackCallback("GET /oauth2callback?code=%zz HTTP/1.1", "/oauth2callback"), "loopback rejects bad escapes");
+        check(!parseLoopbackCallback("POST /oauth2callback?code=a HTTP/1.1", "/oauth2callback"), "loopback accepts only GET");
+    }
     Metric unavailable;
     unavailable.state = MetricState::Unavailable;
     check(!unavailable.visibleOnMonitor(), "unavailable metrics stay off the monitor");
@@ -1286,6 +1335,26 @@ int main() {
     check(pickLatestValidToken(parsedRecent, olderStored, nowMs) == TokenPick::Left,
           "newer Codex last_refresh beats a stored token that only has a future expiry");
     check(cliFormatForProvider("deepseek") == std::nullopt, "DeepSeek has no CLI config path");
+    check(cliFormatForProvider("mistral") == CliCredentialFormat::VibeEnv, "Mistral uses Vibe's dotenv credential");
+    check(cliHomeRelativePaths("mistral").size() == 1 && cliHomeRelativePaths("mistral")[0] == ".vibe/.env",
+          "Vibe stores MISTRAL_API_KEY in ~/.vibe/.env");
+    const auto vibeEnv = parseCliTokenRecord(CliCredentialFormat::VibeEnv,
+        "# keep\nOTHER=1\nexport MISTRAL_API_KEY=\"mistral-test-key\" # note\n");
+    check(vibeEnv.accessToken == "mistral-test-key" && vibeEnv.refreshToken.empty(),
+          "Vibe dotenv yields the API key and no refresh token");
+    TokenRecord vibeWinner;
+    vibeWinner.accessToken = "mistral-test-key";
+    const auto vibeMerged = mergeCliCredentialJson(CliCredentialFormat::VibeEnv, "FOO=bar\nMISTRAL_API_KEY=old\n", vibeWinner);
+    check(vibeMerged.find('{') == std::string::npos && vibeMerged.find("FOO=bar\n") != std::string::npos
+              && vibeMerged.find("MISTRAL_API_KEY=mistral-test-key\n") != std::string::npos
+              && parseCliTokenRecord(CliCredentialFormat::VibeEnv, vibeMerged).accessToken == "mistral-test-key",
+          "Vibe write-back replaces only the API key line");
+    TokenRecord vibeQuoted;
+    vibeQuoted.accessToken = "mistral test#key";
+    const auto vibeQuotedMerged = mergeCliCredentialJson(CliCredentialFormat::VibeEnv, "", vibeQuoted);
+    check(vibeQuotedMerged == "MISTRAL_API_KEY=\"mistral test#key\"\n"
+              && parseCliTokenRecord(CliCredentialFormat::VibeEnv, vibeQuotedMerged).accessToken == "mistral test#key",
+          "a Vibe key with spaces or a hash is quoted");
     check(cliHomeRelativePaths("openai").size() == 1 && cliHomeRelativePaths("openai")[0] == ".codex/auth.json",
           "Codex CLI path is relative to the user home");
     check(cliHomeRelativePaths("anthropic")[0] == ".claude/.credentials.json", "Claude CLI path is relative to the user home");
@@ -1387,6 +1456,29 @@ int main() {
     const std::string codexJwt = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1qd3QifX0.sig";
     check(chatgptAccountIdFromJwt(codexJwt) == "acct-jwt" && chatgptAccountIdFromJwt("opaque-token").empty(),
           "ChatGPT account id decodes from the JWT payload");
+    check(accountNameFromJson(R"({"preferred_username":"alice","email":"alice@example.com","name":"Alice Smith"})") == "alice",
+          "account labels prefer the username over email and full name");
+    check(accountNameFromJson(R"({"account":{"uuid":"account-a","email":"alice@example.com"},"organization":{"name":"Work"}})") == "alice@example.com",
+          "Claude profile account email labels its saved slot");
+    check(accountNameFromJson(R"({"https://api.openai.com/profile":{"email":"bob@example.com"}})") == "bob@example.com",
+          "OpenAI profile claims supply an account label");
+    check(accountNameFromJson(R"({"username":null,"email":"alice@example.com"})") == "alice@example.com",
+          "a null username cannot consume a neighboring JSON value");
+    check(accountNameFromJson(R"({"email":"","name":"  Alice\nSmith  "})") == "Alice Smith",
+          "empty names fall back and control characters stay out of UI labels");
+    check(accountNameFromJson(R"({"user":{"name":"Jos\u00e9 \uD83D\uDE80 \"AJ\""}})") == "Jos\xc3\xa9 \xf0\x9f\x9a\x80 \"AJ\"",
+          "account names decode Unicode, surrogate pairs, and escaped quotes");
+    check(accountNameFromJson(R"({"account_id":"account-a","access_token":"secret","organization":{"name":"Work"}})").empty()
+              && accountNameFromJson(R"({"access_token":"username","refresh_token":"secret"})").empty()
+              && accountNameFromJson(R"({"username":"\uD800"})").empty()
+              && accountNameFromJson("{broken").empty(),
+          "missing or malformed account names do not expose IDs, tokens, or organization names");
+    const std::string namedJwt = "e30.eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0.sig";
+    check(accountNameFromJwt(namedJwt) == "alice@example.com"
+              && accountNameFromJwt(codexJwt).empty()
+              && accountNameFromJwt("opaque-api-key").empty()
+              && accountNameFromJwt("e30.@@@.sig").empty(),
+          "JWT login names decode without using opaque credentials or account IDs as labels");
     TokenRecord codexNoAccount;
     codexNoAccount.accessToken = codexJwt;
     codexNoAccount.refreshToken = "codex-new-r";
@@ -1412,6 +1504,16 @@ int main() {
     const auto antigravityPaths = cliHomeRelativePaths("antigravity");
     check(std::ranges::find(antigravityPaths, ".gemini/antigravity-cli/antigravity-oauth-token") != antigravityPaths.end(),
           "Antigravity CLI credential path is discovered");
+    const std::string packedSecret(28, 'a');
+    const std::string packedBinary =
+        "generateContentGOCSPX-" + packedSecret + "cloudcode-pa.sandbox.googleapis.com "
+        "noise123456789012-abcdefghij.apps.googleusercontent.com";
+    const auto packedClients = antigravityClientsInBinary(packedBinary);
+    check(packedClients.size() == 1 && packedClients[0].secret == "GOCSPX-" + packedSecret &&
+              packedClients[0].id == "123456789012-abcdefghij.apps.googleusercontent.com",
+          "agy client secret is read when the next string is packed against it");
+    check(antigravityClientsInBinary("generateContentGOCSPX-short cloud").empty(),
+          "a short or broken agy secret is ignored");
 
     const char* geminiExisting = R"({"access_token":"old","refresh_token":"old-r","token_type":"Bearer","scope":"keep-scope","expiry_date":1})";
     TokenRecord geminiWinner;

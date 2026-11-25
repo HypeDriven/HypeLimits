@@ -97,7 +97,10 @@ std::optional<std::size_t> findDepth1Key(std::string_view json, std::size_t open
     int depth = 0;
     for (std::size_t i = open + 1; i < close;) {
         if (json[i] == '"') {
-            if (depth == 0 && json.substr(i, needle.size()) == needle) return i;
+            if (depth == 0 && json.substr(i, needle.size()) == needle) {
+                const auto after = skipWs(json, i + needle.size());
+                if (after < close && json[after] == ':') return i;
+            }
             i = skipJsonString(json, i);
             continue;
         }
@@ -179,6 +182,62 @@ std::string ensureNestedObject(std::string json, std::size_t parentOpen, std::st
     return setObjectField(std::move(json), parentOpen, key, "{}");
 }
 
+std::string accountNameInObject(std::string_view json, std::size_t open, std::size_t close) {
+    for (const auto key : {"preferred_username", "username", "email", "email_address", "emailAddress",
+                           "display_name", "displayName", "full_name", "name"}) {
+        const auto at = findDepth1Key(json, open, close, key);
+        if (!at) continue;
+        const auto colon = json.find(':', *at + std::string_view(key).size() + 2);
+        if (colon == std::string_view::npos) continue;
+        const auto start = skipWs(json, colon + 1);
+        if (start >= close || json[start] != '"') continue;
+        const auto end = skipJsonString(json, start);
+        if (end > close || json[end - 1] != '"') continue;
+        std::string name;
+        bool valid = true;
+        auto hexUnit = [&](std::size_t& i) -> std::optional<unsigned int> {
+            if (i + 4 >= end - 1) return std::nullopt;
+            unsigned int value = 0;
+            for (int digit = 0; digit < 4; ++digit) {
+                const char ch = json[++i];
+                value <<= 4;
+                if (ch >= '0' && ch <= '9') value += ch - '0';
+                else if (ch >= 'a' && ch <= 'f') value += ch - 'a' + 10;
+                else if (ch >= 'A' && ch <= 'F') value += ch - 'A' + 10;
+                else return std::nullopt;
+            }
+            return value;
+        };
+        for (auto i = start + 1; i + 1 < end; ++i) {
+            unsigned int ch = static_cast<unsigned char>(json[i]);
+            if (ch == '\\') {
+                ch = static_cast<unsigned char>(json[++i]);
+                if (ch == 'u') {
+                    auto unit = hexUnit(i);
+                    if (!unit) { valid = false; break; }
+                    ch = *unit;
+                    if (ch >= 0xd800 && ch <= 0xdbff) {
+                        if (i + 2 >= end - 1 || json[i + 1] != '\\' || json[i + 2] != 'u') { valid = false; break; }
+                        i += 2;
+                        unit = hexUnit(i);
+                        if (!unit || *unit < 0xdc00 || *unit > 0xdfff) { valid = false; break; }
+                        ch = 0x10000 + ((ch - 0xd800) << 10) + (*unit - 0xdc00);
+                    } else if (ch >= 0xdc00 && ch <= 0xdfff) { valid = false; break; }
+                    if (ch >= 0x10000) name.push_back(static_cast<char>(0xf0 | (ch >> 18)));
+                    if (ch >= 0x800) name.push_back(static_cast<char>((ch >= 0x10000 ? 0x80 : 0xe0) | ((ch >> 12) & 0x3f)));
+                    if (ch >= 0x80) name.push_back(static_cast<char>((ch >= 0x800 ? 0x80 : 0xc0) | ((ch >> 6) & 0x3f)));
+                    if (ch >= 0x80) { name.push_back(static_cast<char>(0x80 | (ch & 0x3f))); continue; }
+                } else if (ch == 'n' || ch == 'r' || ch == 't' || ch == 'b' || ch == 'f') ch = ' ';
+                else if (ch != '"' && ch != '\\' && ch != '/') { valid = false; break; }
+            }
+            name.push_back(ch < 0x20 || ch == 0x7f ? ' ' : static_cast<char>(ch));
+        }
+        const auto first = name.find_first_not_of(' ');
+        if (valid && first != std::string::npos) return name.substr(first, name.find_last_not_of(' ') - first + 1);
+    }
+    return {};
+}
+
 std::optional<std::int64_t> parseExpiryMs(std::string_view json, std::size_t start) {
     for (const char* key : {"expiresAt", "expires_at", "expiry_date", "expires"}) {
         if (const auto value = jsonNumber(json, key, start)) {
@@ -225,8 +284,86 @@ std::string emptySkeleton(CliCredentialFormat format) {
     case CliCredentialFormat::GrokAuth:
     case CliCredentialFormat::GeminiOauth:
     case CliCredentialFormat::KimiCredentials: return "{}";
+    case CliCredentialFormat::VibeEnv: return "MISTRAL_API_KEY=\n";
     }
     return "{}";
+}
+
+std::string_view trimEnv(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r')) value.remove_suffix(1);
+    return value;
+}
+
+TokenRecord parseVibeEnv(std::string_view text) {
+    TokenRecord record;
+    std::size_t lineStart = 0;
+    while (lineStart <= text.size()) {
+        const auto end = text.find('\n', lineStart);
+        auto line = trimEnv(text.substr(lineStart, end == std::string_view::npos ? std::string_view::npos : end - lineStart));
+        lineStart = end == std::string_view::npos ? text.size() + 1 : end + 1;
+        if (line.starts_with("export ")) line = trimEnv(line.substr(7));
+        if (line.empty() || line.front() == '#') continue;
+        const auto eq = line.find('=');
+        if (eq == std::string_view::npos) continue;
+        const auto key = trimEnv(line.substr(0, eq));
+        if (key != "MISTRAL_API_KEY") continue;
+        auto value = trimEnv(line.substr(eq + 1));
+        if (!value.empty() && (value.front() == '"' || value.front() == '\'')) {
+            const char quote = value.front();
+            if (const auto close = value.find(quote, 1); close != std::string_view::npos) value = value.substr(1, close - 1);
+        } else if (const auto comment = value.find('#'); comment != std::string_view::npos) {
+            value = trimEnv(value.substr(0, comment));
+        }
+        if (!value.empty()) record.accessToken = std::string(value);
+    }
+    return record;
+}
+
+std::string mergeVibeEnv(std::string_view existing, std::string_view token) {
+    if (token.empty()) return std::string(existing);
+    const bool quote = token.find_first_of(" #\t") != std::string_view::npos;
+    const std::string rendered = quote ? "\"" + std::string(token) + "\"" : std::string(token);
+    std::string out;
+    bool replaced = false;
+    std::size_t i = 0;
+    while (i < existing.size()) {
+        const auto end = existing.find('\n', i);
+        const auto line = existing.substr(i, end == std::string_view::npos ? std::string_view::npos : end - i);
+        const bool cr = !line.empty() && line.back() == '\r';
+        const auto body = cr ? line.substr(0, line.size() - 1) : line;
+        auto trimmed = body;
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
+        auto keyView = trimmed;
+        const bool hasExport = keyView.starts_with("export ");
+        if (hasExport) {
+            keyView.remove_prefix(7);
+            while (!keyView.empty() && (keyView.front() == ' ' || keyView.front() == '\t')) keyView.remove_prefix(1);
+        }
+        const auto eq = keyView.find('=');
+        auto key = eq == std::string_view::npos ? std::string_view{} : keyView.substr(0, eq);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+        if (key == "MISTRAL_API_KEY") {
+            out.append(body.substr(0, body.size() - trimmed.size()));
+            if (hasExport) out += "export ";
+            out += "MISTRAL_API_KEY=";
+            out += rendered;
+            if (cr) out.push_back('\r');
+            replaced = true;
+        } else {
+            out.append(line);
+        }
+        if (end == std::string_view::npos) break;
+        out.push_back('\n');
+        i = end + 1;
+    }
+    if (!replaced) {
+        if (!out.empty() && out.back() != '\n') out.push_back('\n');
+        out += "MISTRAL_API_KEY=";
+        out += rendered;
+        out.push_back('\n');
+    }
+    return out;
 }
 
 } // namespace
@@ -330,6 +467,7 @@ std::vector<std::string> cliHomeRelativePaths(std::string_view providerId) {
     if (providerId == "moonshot") {
         return {".kimi-code/credentials/kimi-code.json", ".kimi/credentials/kimi-code.json", ".kimi/credentials.json"};
     }
+    if (providerId == "mistral") return {".vibe/.env"};
     return {};
 }
 
@@ -343,10 +481,12 @@ std::optional<CliCredentialFormat> cliFormatForProvider(std::string_view provide
     if (providerId == "xai") return CliCredentialFormat::GrokAuth;
     if (providerId == "antigravity") return CliCredentialFormat::GeminiOauth;
     if (providerId == "moonshot") return CliCredentialFormat::KimiCredentials;
+    if (providerId == "mistral") return CliCredentialFormat::VibeEnv;
     return std::nullopt;
 }
 
 TokenRecord parseCliTokenRecord(CliCredentialFormat format, std::string_view json) {
+    if (format == CliCredentialFormat::VibeEnv) return parseVibeEnv(json);
     if (!looksLikeObject(json)) return {};
     const auto root = skipWs(json, 0);
     if (format == CliCredentialFormat::ClaudeOauth) {
@@ -389,7 +529,76 @@ std::string chatgptAccountIdFromJwt(std::string_view token) {
     return jsonString(payload, "chatgpt_account_id").value_or(std::string{});
 }
 
+std::string accountNameFromJson(std::string_view json) {
+    const auto root = skipWs(json, 0);
+    if (root >= json.size() || json[root] != '{') return {};
+    const auto close = matchingBrace(json, root);
+    if (!close) return {};
+    if (auto name = accountNameInObject(json, root, *close); !name.empty()) return name;
+    // Restrict nested searches to user objects; organization names must never label a login.
+    for (const auto key : {"account", "user", "profile", "oauthAccount", "https://api.openai.com/profile"}) {
+        if (const auto object = nestedObject(json, root, key)) {
+            if (auto name = accountNameInObject(json, object->first, object->second); !name.empty()) return name;
+        }
+    }
+    return {};
+}
+
+std::string accountNameFromJwt(std::string_view token) {
+    const auto first = token.find('.');
+    if (first == std::string_view::npos) return {};
+    const auto second = token.find('.', first + 1);
+    if (second == std::string_view::npos) return {};
+    return accountNameFromJson(base64UrlDecode(token.substr(first + 1, second - first - 1)));
+}
+
+namespace {
+
+bool googleOauthChar(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '-' || ch == '_';
+}
+
+} // namespace
+
+void scanAntigravityBinary(std::string_view bytes, AntigravityBinaryScan& found) {
+    constexpr std::string_view kSecretMarker = "generateContentGOCSPX-";
+    constexpr std::string_view kClientSuffix = ".apps.googleusercontent.com";
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (found.secret.empty() && i + kSecretMarker.size() + 28 <= bytes.size() &&
+            bytes.substr(i, kSecretMarker.size()) == kSecretMarker) {
+            const auto body = bytes.substr(i + kSecretMarker.size(), 28);
+            if (std::ranges::all_of(body, [](char ch) { return googleOauthChar(static_cast<unsigned char>(ch)); })) {
+                found.secret = "GOCSPX-";
+                found.secret.append(body);
+            }
+        }
+        if (i + kClientSuffix.size() <= bytes.size() && bytes.substr(i, kClientSuffix.size()) == kClientSuffix) {
+            std::size_t begin = i;
+            while (begin > 0 && googleOauthChar(static_cast<unsigned char>(bytes[begin - 1]))) --begin;
+            const auto body = bytes.substr(begin, i - begin);
+            const auto hyphen = body.rfind('-');
+            if (hyphen == std::string_view::npos || hyphen < 6) continue;
+            std::size_t project = hyphen;
+            while (project > 0 && bytes[begin + project - 1] >= '0' && bytes[begin + project - 1] <= '9') --project;
+            if (hyphen - project < 6 || body.size() < hyphen + 9) continue;
+            const auto id = std::string(body.substr(project)) + std::string(kClientSuffix);
+            if (std::ranges::find(found.clientIds, id) == found.clientIds.end()) found.clientIds.push_back(id);
+        }
+    }
+}
+
+std::vector<AntigravityBinaryClient> antigravityClientsInBinary(std::string_view bytes) {
+    AntigravityBinaryScan found;
+    scanAntigravityBinary(bytes, found);
+    if (found.secret.empty()) return {};
+    std::vector<AntigravityBinaryClient> clients;
+    clients.reserve(found.clientIds.size());
+    for (const auto& id : found.clientIds) clients.push_back({id, found.secret});
+    return clients;
+}
+
 std::string mergeCliCredentialJson(CliCredentialFormat format, std::string_view existingJson, const TokenRecord& winner) {
+    if (format == CliCredentialFormat::VibeEnv) return mergeVibeEnv(existingJson, winner.accessToken);
     std::string json = looksLikeObject(existingJson) ? std::string(existingJson) : emptySkeleton(format);
     auto root = skipWs(json, 0);
     if (root >= json.size() || json[root] != '{' || !matchingBrace(json, root)) {
