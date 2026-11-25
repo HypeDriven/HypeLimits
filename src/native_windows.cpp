@@ -3364,6 +3364,8 @@ private:
     std::vector<std::size_t> autoReauthQueue_;
     bool autoReauthBusy_{false};
     bool signInInProgress_{false};
+    // Set while a second or later account is being added, so its sign-in leaves the CLI on the selected account.
+    bool addingBackgroundAccount_{false};
 };
 
 VOID CALLBACK networkChangedCallback(PVOID context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
@@ -4787,9 +4789,19 @@ void App::addAccount() {
     SecureZeroMemory(old.refreshToken.data(), old.refreshToken.size());
     const DWORD slot = readDword((L"Provider." + id + L".AccountCount").c_str(), 1);
     if (slot >= 100) { MessageBoxW(dialogParent(), L"Up to 100 account slots are supported per provider.", kAppName, MB_ICONINFORMATION); return; }
+    // Only the provider's first account becomes the selected one; later accounts are added alongside it.
+    bool firstAccount = true;
+    for (DWORD other = 0; other < slot && firstAccount; ++other) {
+        auto auth = loadStoredAuth(accountKey(id, other));
+        firstAccount = auth.token.empty() && auth.refreshToken.empty();
+        SecureZeroMemory(auth.token.data(), auth.token.size());
+        SecureZeroMemory(auth.refreshToken.data(), auth.refreshToken.size());
+    }
     writeDword((L"Provider." + id + L".ManagedAccounts").c_str(), 1);
     writeDword((L"Provider." + id + L".ActiveAccount").c_str(), slot);
+    addingBackgroundAccount_ = !firstAccount;
     connectProvider();
+    addingBackgroundAccount_ = false;
     writeDword((L"Provider." + id + L".ActiveAccount").c_str(), previous);
     auto added = loadStoredAuth(accountKey(id, slot));
     const bool saved = !added.token.empty();
@@ -4797,7 +4809,7 @@ void App::addAccount() {
     SecureZeroMemory(added.refreshToken.data(), added.refreshToken.size());
     if (saved) {
         writeDword((L"Provider." + id + L".AccountCount").c_str(), slot + 1);
-        selectAccount(index, slot);
+        if (firstAccount) selectAccount(index, slot);
     } else {
         writeDword((L"Provider." + id + L".ManagedAccounts").c_str(), wasManaged ? 1 : 0);
     }
@@ -4973,7 +4985,7 @@ void App::connectProvider() {
         if (selectedProvider_ < autoReauthTried_.size()) autoReauthTried_[selectedProvider_] = 0;
         provider.connected = true;
         // An explicit sign-in is the one background-free case that may replace the CLI's login.
-        if (cliTokenSyncEnabled() && allowOfficialCli(provider.definition.id)) applyAccountToCli(provider.definition.id, auth);
+        if (!addingBackgroundAccount_ && cliTokenSyncEnabled() && allowOfficialCli(provider.definition.id)) applyAccountToCli(provider.definition.id, auth);
         SecureZeroMemory(auth.token.data(), auth.token.size());
         SecureZeroMemory(auth.refreshToken.data(), auth.refreshToken.size());
         PostMessageW(trayWindow_, WM_COMMAND, IdTrayRefresh, 0);
