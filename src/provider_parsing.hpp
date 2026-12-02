@@ -38,8 +38,9 @@ struct ProviderUsage {
 [[nodiscard]] std::optional<std::string> jsonString(std::string_view json, std::string_view key, std::size_t start = 0);
 [[nodiscard]] std::optional<double> jsonNumber(std::string_view json, std::string_view key, std::size_t start = 0);
 [[nodiscard]] std::optional<TimePoint> parseTimestamp(std::string_view value);
-// Delta-seconds form of an HTTP Retry-After header, capped at one day. HTTP dates are not used by these providers.
-[[nodiscard]] std::optional<std::chrono::seconds> parseRetryAfter(std::string_view value);
+// Delay requested by an HTTP Retry-After header, given as seconds or a GMT date.
+[[nodiscard]] std::optional<std::chrono::seconds> parseRetryAfter(
+    std::string_view value, TimePoint receivedAt = std::chrono::system_clock::now());
 
 // Query values from the first line of a browser's loopback OAuth redirect ("GET /path?code=..&state=.. HTTP/1.1").
 struct LoopbackCallback {

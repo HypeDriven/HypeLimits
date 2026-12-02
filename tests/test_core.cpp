@@ -578,7 +578,7 @@ void testActivityHistory() {
               "the scan cache stores totals, not log text or secrets");
         const auto restored = parseSessionLogCache(saved);
         check(restored.entries.size() == cache.entries.size(), "a scan-cache round trip keeps every file");
-        check(saved.starts_with("HLSL3\n"), "the scan cache records which organization a file named");
+        check(saved.starts_with("HLSL4\n"), "the scan cache records which organization a file named");
         check(std::ranges::all_of(restored.entries, [](const SessionLogCacheEntry& entry) { return entry.accountId == "local"; }),
               "a log that names no organization stays unattributed in the scan cache");
         check(parseSessionLogCache("HLSL1\nE anthropic 1 1 1\n/tmp/a\n").entries.empty(), "a truncated scan cache is empty");
@@ -684,7 +684,9 @@ void testActivityHistory() {
             std::ofstream parentB(sessionB);
             parentB << assistant("b-parent", 7);
             std::ofstream childB(sessionBChild);
-            childB << organizationLine(kOrgB) << assistant("b-child", 1);
+            childB << std::format("{{\"type\":\"session-owner\",\"organizationUuid\":\"{}\",\"accountUuid\":\"{}\",\"sessionId\":\"{}\"}}\n",
+                                  kOrgB, kAccountB, kSessionB)
+                   << assistant("b-child", 1);
             std::ofstream parentC(sessionC);
             parentC << organizationLine(kOrgA) << assistant("c-a", 2);
             std::ofstream one(sessionCOne);
@@ -782,6 +784,23 @@ void testActivityHistory() {
               "the first login shows only its own Claude logs");
         check(std::abs(activityStats(history, now, "anthropic", "1").lifetimeTokens - 11.0) < 0.001,
               "the second login shows only its own Claude logs");
+
+        auto oldOwnerCache = serializeSessionLogCache(cache);
+        oldOwnerCache.replace(0, 5, "HLSL3");
+        const auto childLabel = oldOwnerCache.find(std::string(kOrgB) + " R\n", oldOwnerCache.find(sessionB.generic_string()));
+        check(childLabel != std::string::npos, "the session-owner fixture has a cached organization");
+        if (childLabel != std::string::npos) {
+            oldOwnerCache.replace(childLabel, kOrgB.size(), "local");
+            auto legacy = parseSessionLogCache(oldOwnerCache);
+            check(accountForPath(legacy, std::string(kSessionB) + "/subagents/agent.jsonl").empty(),
+                  "legacy unattributed logs are due for an organization scan");
+            legacy.requests = cache.requests;
+            check(refreshSessionLogCache(legacy, home) == SessionLogScan::Updated, "unchanged logs are checked for session owners on upgrade");
+            const auto reassigned = sessionLogImports(legacy);
+            const auto recovered = std::ranges::find(reassigned, kOrgB, &LocalSessionImport::accountId);
+            check(recovered != reassigned.end() && recovered->days.size() == 1 && recovered->days.front().tokens == 11.0,
+                  "rescanning an unchanged owner record recovers its account totals");
+        }
 
         std::string older;
         older += "HLSL1\n";
@@ -898,7 +917,7 @@ void testActivityHistory() {
         pending.entries.push_back(SessionLogCacheEntry{"anthropic", "/tmp/a.jsonl", 1, 2, {}, {}});
         const auto pendingText = serializeSessionLogCache(pending);
         const auto pendingRestored = parseSessionLogCache(pendingText);
-        check(pendingText.starts_with("HLSL3\n") && pendingRestored.entries.size() == 1
+        check(pendingText.starts_with("HLSL4\n") && pendingRestored.entries.size() == 1
                   && pendingRestored.entries.front().accountId.empty(),
               "a Claude file that has not been scanned stays pending across a round trip");
         fs::remove_all(root, removeError);
@@ -1027,10 +1046,37 @@ int main() {
         allowance.used = 75;
         allowance.recordAllowanceReading(*allowance.observedAt);
         check(allowance.allowanceHistory.marker(start + 80min).fraction == 0.5,
-              "pruning keeps the reading just before the cutoff");
+              "a newer reading leaves the one-hour cutoff unchanged");
         allowance.kind = MetricKind::ApiCredit;
         allowance.recordAllowanceReading(*allowance.observedAt);
-        check(!allowance.allowanceHistory.marker(start + 2h).fraction, "currency balances have no allowance marker");
+        check(!allowance.allowanceHistory.marker(start + 2h).fraction
+                  && !allowance.allowanceHistory.startOfDayMarker(start, start + 2h),
+              "currency balances have neither allowance marker");
+    }
+
+    {
+        using namespace std::chrono_literals;
+        const TimePoint midnight{48h};
+        AllowanceHistory history;
+        history.record(midnight - 3h, 0.875, midnight + 10h);
+        history.record(midnight + 2h, 0.75, midnight + 10h);
+        history.record(midnight + 24h, 0.5, midnight + 28h);
+        const auto dayMarker = history.startOfDayMarker(midnight, midnight + 24h);
+        check(dayMarker && dayMarker->fraction == 0.875 && !dayMarker->firstReadingAt,
+              "a long local day keeps the valid pre-midnight reading across a reset and pruning");
+        const auto nextDay = history.startOfDayMarker(midnight + 25h, midnight + 25h);
+        check(nextDay && nextDay->fraction == 0.5 && !nextDay->firstReadingAt,
+              "the next midnight moves the marker to the new day");
+
+        AllowanceHistory afterReset;
+        afterReset.record(midnight - 5min, 0.125, midnight);
+        check(!afterReset.startOfDayMarker(midnight, midnight), "a reset at midnight ends the previous reading");
+        afterReset.record(midnight + 5min, 1.0, midnight + 5h);
+        afterReset.record(midnight + 10min, 0.75, midnight + 5h);
+        check(!afterReset.startOfDayMarker(midnight, midnight + 1min), "a future reading cannot set the day marker");
+        const auto firstOfDay = afterReset.startOfDayMarker(midnight, midnight + 12h);
+        check(firstOfDay && firstOfDay->fraction == 1.0 && firstOfDay->firstReadingAt == midnight + 5min,
+              "the first usable reading of the day serves as a labeled fallback");
     }
 
     Metric credit;
@@ -1180,8 +1226,14 @@ int main() {
         settleRateLimit(read, false, recent);
         check(!read.rateLimitedUntil, "a read that failed without a 429 sets no limit");
     }
-    check(parseRetryAfter("999999999") == std::chrono::seconds{86400}, "Retry-After is capped at one day");
-    check(!parseRetryAfter("Wed, 21 Oct 2026 07:28:00 GMT") && !parseRetryAfter(""), "HTTP-date Retry-After is ignored");
+    check(parseRetryAfter("172800") == std::chrono::hours{48}, "Retry-After can exceed a day");
+    const auto receivedAt = *parseTimestamp("2026-10-21T07:21:01Z");
+    check(parseRetryAfter("Wed, 21 Oct 2026 07:28:00 GMT", receivedAt) == std::chrono::seconds{419}, "HTTP-date Retry-After is honored");
+    check(parseRetryAfter("Wed, 21 Oct 2026 07:28:00 GMT", receivedAt + std::chrono::hours{1}) == std::chrono::seconds{0},
+          "an elapsed Retry-After still falls back to the local minimum");
+    check(!parseRetryAfter("Wed, 31 Feb 2026 07:28:00 GMT", receivedAt) && !parseRetryAfter(""), "invalid Retry-After values fall back");
+    check(rateLimitDeadline(recent, parseRetryAfter("999999999999999999999"), 0) == TimePoint::max(),
+          "an oversized Retry-After cannot overflow the deadline");
     markLocalDrawdown(limited, recent);
     check(limited.metrics[0].lastDrawdownAt == recent, "local token activity marks a visible allowance as drawing down");
     ProviderSnapshot polledCopy;

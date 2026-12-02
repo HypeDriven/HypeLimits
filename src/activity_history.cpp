@@ -586,6 +586,13 @@ struct SessionStream {
     bool ok{false};
 };
 
+std::string claudeOrganizationInLine(std::string_view line) {
+    if (line.find("\"organizationUuid\"") == std::string_view::npos) return {};
+    if (!jsonFieldEquals(line, "type", "session-owner") && !jsonFieldEquals(line, "type", "credential_org")) return {};
+    auto organization = jsonStringIn(line, "organizationUuid");
+    return isUuid(organization) ? organization : std::string{};
+}
+
 SessionStream parseSessionLogStream(std::istream& input, bool collectOrganization, std::string_view conversationId) {
     SessionStream parsed;
     std::unordered_map<std::string, SeenUse> seen;
@@ -594,10 +601,9 @@ SessionStream parseSessionLogStream(std::istream& input, bool collectOrganizatio
     while (std::getline(input, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.size() > 64 * 1024 * 1024) continue;
-        if (collectOrganization && line.find("organizationUuid") != std::string::npos
-            && line.find("credential_org") != std::string::npos && jsonFieldEquals(line, "type", "credential_org")) {
-            const auto organization = jsonStringIn(line, "organizationUuid");
-            if (isUuid(organization)) organizations.insert(organization);
+        if (collectOrganization) {
+            auto organization = claudeOrganizationInLine(line);
+            if (!organization.empty()) organizations.insert(std::move(organization));
         }
         if (line.find("\"input_tokens\"") == std::string::npos && line.find("turn_completed") == std::string::npos
             && line.find("usage.record") == std::string::npos && line.find("PLANNER_RESPONSE") == std::string::npos
@@ -627,11 +633,9 @@ std::string claudeOrganizationAccount(std::istream& input) {
     while (std::getline(input, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.size() > 64 * 1024 * 1024) continue;
-        if (line.find("organizationUuid") == std::string::npos || line.find("credential_org") == std::string::npos) continue;
-        if (!jsonFieldEquals(line, "type", "credential_org")) continue;
-        const auto organization = jsonStringIn(line, "organizationUuid");
-        if (!isUuid(organization)) continue;
-        organizations.insert(organization);
+        auto organization = claudeOrganizationInLine(line);
+        if (organization.empty()) continue;
+        organizations.insert(std::move(organization));
         if (organizations.size() > 1) return "mixed";
     }
     if (!input.eof() && input.fail()) return {};
@@ -789,7 +793,7 @@ TimePoint timePointOnLocalDay(CivilDay day, int hour, int minute) {
         std::chrono::year{day.year} / std::chrono::month{day.month} / std::chrono::day{day.day}};
     const auto local = localDay + std::chrono::hours{hour} + std::chrono::minutes{minute};
     try {
-        const std::chrono::zoned_time zoned{std::chrono::current_zone(), local};
+        const std::chrono::zoned_time zoned{std::chrono::current_zone(), local, std::chrono::choose::earliest};
         return std::chrono::clock_cast<std::chrono::system_clock>(zoned.get_sys_time());
     } catch (const std::exception&) {
         return TimePoint{toSysDays(day)} + std::chrono::hours{hour} + std::chrono::minutes{minute};
@@ -1223,7 +1227,7 @@ std::vector<LocalSessionImport> assignClaudeSessionImports(std::span<const Local
 }
 
 std::string serializeSessionLogCache(const SessionLogCache& cache) {
-    std::string text = "HLSL3\n";
+    std::string text = "HLSL4\n";
     for (const auto& entry : cache.entries) {
         if (!knownSessionProvider(entry.providerId) || entry.path.empty() || entry.path.find('\n') != std::string::npos) continue;
         const auto account = cacheAccountLabel(entry);
@@ -1264,8 +1268,9 @@ SessionLogCache parseSessionLogCache(std::string_view text) {
         return true;
     };
     std::string_view line;
-    if (!nextLine(line) || (line != "HLSL1" && line != "HLSL2" && line != "HLSL3")) return {};
-    const bool version3 = line == "HLSL3";
+    if (!nextLine(line) || (line != "HLSL1" && line != "HLSL2" && line != "HLSL3" && line != "HLSL4")) return {};
+    const bool version4 = line == "HLSL4";
+    const bool version3 = version4 || line == "HLSL3";
     const bool version2 = version3 || line == "HLSL2";
     std::set<std::string> paths;
     while (nextLine(line)) {
@@ -1287,6 +1292,8 @@ SessionLogCache parseSessionLogCache(std::string_view text) {
             }
             if (!providerField || !modifiedField || !sizeField || !countField || !accountField || !rest.empty()) return {};
             if (!cacheAccountId(*accountField, accountId)) return {};
+            // Legacy scans could miss session-owner records. Rescan unattributed Claude files for organization only.
+            if (!version4 && *providerField == "anthropic" && accountId == kLocalSessionAccount) accountId.clear();
         } else if (!providerField || !modifiedField || !sizeField || !countField || !rest.empty()) {
             return {};
         }

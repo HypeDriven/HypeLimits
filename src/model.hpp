@@ -20,10 +20,16 @@ struct AllowanceMarker {
     std::optional<TimePoint> nextUpdate;
 };
 
+struct AllowanceDayMarker {
+    double fraction;
+    std::optional<TimePoint> firstReadingAt;
+};
+
 class AllowanceHistory {
 public:
     void record(TimePoint observedAt, double fraction, std::optional<TimePoint> resetAt);
     [[nodiscard]] AllowanceMarker marker(TimePoint now) const;
+    [[nodiscard]] std::optional<AllowanceDayMarker> startOfDayMarker(TimePoint midnight, TimePoint now) const;
 
 private:
     struct Reading {
@@ -111,6 +117,7 @@ inline constexpr std::chrono::seconds kUsageActivityFade{60 * 60};
 [[nodiscard]] RgbColor applyUsageActivity(RgbColor color, double activity);
 [[nodiscard]] bool usageDrewDownSince(const Metric& previous, const Metric& current);
 [[nodiscard]] bool providerRateLimited(const ProviderSnapshot& provider, TimePoint now);
+[[nodiscard]] TimePoint rateLimitDeadline(TimePoint now, std::optional<std::chrono::seconds> retryAfter, unsigned int streak);
 // How long to leave an account's usage alone after a 429: the provider's Retry-After, but at least 5 minutes doubling
 // with each consecutive 429 up to an hour. A missing or zero Retry-After must not mean "ask again next poll".
 [[nodiscard]] std::chrono::seconds rateLimitDelay(std::optional<std::chrono::seconds> retryAfter, unsigned int streak);

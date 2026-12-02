@@ -5,10 +5,14 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <string>
 
 namespace hypelimits {
@@ -283,17 +287,26 @@ std::optional<LoopbackCallback> parseLoopbackCallback(std::string_view request, 
     return result;
 }
 
-std::optional<std::chrono::seconds> parseRetryAfter(std::string_view value) {
+std::optional<std::chrono::seconds> parseRetryAfter(std::string_view value, TimePoint receivedAt) {
+    using namespace std::chrono;
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r' || value.back() == '\n')) value.remove_suffix(1);
-    if (value.empty() || !std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; })) return std::nullopt;
-    constexpr long long kMax = 24 * 60 * 60;
-    long long seconds = 0;
-    for (const char c : value) {
-        seconds = seconds * 10 + (c - '0');
-        if (seconds > kMax) return std::chrono::seconds{kMax};
+    if (value.empty()) return std::nullopt;
+    if (std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; })) {
+        seconds::rep delay{};
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), delay);
+        return parsed.ec == std::errc::result_out_of_range ? seconds::max() : seconds{delay};
     }
-    return std::chrono::seconds{seconds};
+    std::istringstream input{std::string(value)};
+    input.imbue(std::locale::classic());
+    std::tm date{};
+    input >> std::get_time(&date, "%a, %d %b %Y %H:%M:%S GMT");
+    if (input.fail() || input.peek() != std::char_traits<char>::eof()) return std::nullopt;
+    const year_month_day day{year{date.tm_year + 1900}, month{static_cast<unsigned>(date.tm_mon + 1)},
+                             std::chrono::day{static_cast<unsigned>(date.tm_mday)}};
+    if (!day.ok() || date.tm_hour > 23 || date.tm_min > 59 || date.tm_sec > 60) return std::nullopt;
+    const auto deadline = sys_days{day} + hours{date.tm_hour} + minutes{date.tm_min} + seconds{date.tm_sec};
+    return std::max(seconds::zero(), deadline - floor<seconds>(receivedAt));
 }
 
 std::optional<TimePoint> parseTimestamp(std::string_view value) {

@@ -13,8 +13,8 @@ void AllowanceHistory::record(TimePoint observedAt, double fraction, std::option
         readings_.back() = {observedAt, fraction, resetAt};
         return;
     }
-    // Keep the latest reading at or before the cutoff so it can bridge the poll interval.
-    const auto cutoff = std::ranges::upper_bound(readings_, observedAt - kAllowanceLookback, {}, &Reading::observedAt);
+    // Cover local midnight even on a 25-hour day and keep one predecessor to bridge sparse polls.
+    const auto cutoff = std::ranges::upper_bound(readings_, observedAt - std::chrono::hours{26}, {}, &Reading::observedAt);
     if (cutoff != readings_.begin()) readings_.erase(readings_.begin(), cutoff - 1);
     readings_.push_back({observedAt, fraction, resetAt});
 }
@@ -35,6 +35,21 @@ AllowanceMarker AllowanceHistory::marker(TimePoint now) const {
         }
     }
     return marker;
+}
+
+std::optional<AllowanceDayMarker> AllowanceHistory::startOfDayMarker(TimePoint midnight, TimePoint now) const {
+    const auto firstToday = std::ranges::upper_bound(readings_, midnight, {}, &Reading::observedAt);
+    if (firstToday != readings_.begin()) {
+        const auto& latest = *(firstToday - 1);
+        if (!latest.resetAt || midnight < *latest.resetAt) return AllowanceDayMarker{latest.fraction, std::nullopt};
+    }
+    const auto firstValid = std::find_if(firstToday, readings_.end(), [now](const Reading& reading) {
+        return reading.observedAt <= now && (!reading.resetAt || reading.observedAt < *reading.resetAt);
+    });
+    if (firstValid != readings_.end()) {
+        return AllowanceDayMarker{firstValid->fraction, firstValid->observedAt};
+    }
+    return std::nullopt;
 }
 
 void Metric::recordAllowanceReading(TimePoint checkedAt) {
@@ -243,6 +258,13 @@ std::chrono::seconds rateLimitDelay(std::optional<std::chrono::seconds> retryAft
     return std::max(retryAfter.value_or(std::chrono::seconds{0}), floor);
 }
 
+TimePoint rateLimitDeadline(TimePoint now, std::optional<std::chrono::seconds> retryAfter, unsigned int streak) {
+    using namespace std::chrono;
+    const auto delay = rateLimitDelay(retryAfter, streak);
+    const auto maxDelay = floor<seconds>(TimePoint::max()) - ceil<seconds>(now);
+    return delay > maxDelay ? TimePoint::max() : now + delay;
+}
+
 void noteRateLimited(ProviderSnapshot& provider, std::optional<std::chrono::seconds> retryAfter) {
     provider.pendingRetryAfter = std::max(provider.pendingRetryAfter.value_or(std::chrono::seconds{0}),
                                           retryAfter.value_or(std::chrono::seconds{0}));
@@ -253,7 +275,7 @@ void settleRateLimit(ProviderSnapshot& provider, bool gotData, TimePoint now) {
         provider.rateLimitedUntil.reset();
         provider.rateLimitStreak = 0;
     } else if (provider.pendingRetryAfter) {
-        provider.rateLimitedUntil = now + rateLimitDelay(provider.pendingRetryAfter, provider.rateLimitStreak);
+        provider.rateLimitedUntil = rateLimitDeadline(now, provider.pendingRetryAfter, provider.rateLimitStreak);
         ++provider.rateLimitStreak;
     }
     provider.pendingRetryAfter.reset();

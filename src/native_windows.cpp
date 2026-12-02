@@ -80,6 +80,7 @@ constexpr UINT kRefreshCompleteMessage = WM_APP + 2;
 constexpr UINT kNetworkChangedMessage = WM_APP + 3;
 constexpr UINT kAutoReauthMessage = WM_APP + 4;
 constexpr UINT kSessionLogMessage = WM_APP + 5;
+constexpr UINT kUsageRateLimitedMessage = WM_APP + 6;
 constexpr UINT_PTR kPollTimer = 1;
 constexpr UINT_PTR kFlashTimer = 2;
 constexpr UINT_PTR kActivityTimer = 3;
@@ -108,6 +109,7 @@ constexpr COLORREF kAuthRowBackground = RGB(118, 58, 14);
 constexpr COLORREF kAuthRowText = RGB(255, 196, 96);
 constexpr COLORREF kAuthRowTrack = RGB(160, 88, 28);
 constexpr COLORREF kMonitorBackground = RGB(31, 33, 39);
+constexpr COLORREF kDayMarker = RGB(126, 212, 255);
 constexpr COLORREF kActivityBackground = RGB(31, 33, 39);
 constexpr COLORREF kActivityText = RGB(232, 233, 236);
 constexpr COLORREF kActivityMuted = RGB(154, 160, 172);
@@ -2483,6 +2485,12 @@ void failMetric(Metric& metric, DWORD status, const std::string& error) {
     metric.diagnostic = error.empty() ? "The provider returned HTTP " + std::to_string(status) + "." : error;
 }
 
+void markUsageRateLimited(ProviderSnapshot& snapshot, std::wstring_view id) {
+    for (auto& metric : snapshot.metrics) {
+        if (metricFetchable(id, metric.kind) && metric.state != MetricState::Unsupported) failMetric(metric, 429, {});
+    }
+}
+
 void finishRefresh(ProviderSnapshot& snapshot, bool gotData, bool authenticationRejected, DWORD lastStatus, const std::string& lastError) {
     for (auto& metric : snapshot.metrics) {
         if (metric.state != MetricState::Refreshing) continue;
@@ -2558,32 +2566,54 @@ struct ClaudeProfile {
     std::string displayName;
 };
 
-// Lookups are cached per access token so a rejected slot does not re-query every poll.
+// Identity and recent credential checks share a cache, including profile endpoint cooldowns.
 ClaudeProfile claudeProfile(const AuthMaterial& auth, DWORD* status = nullptr) {
     if (auth.token.empty()) return {};
-    static std::map<std::size_t, ClaudeProfile> cache;
+    struct ProfileCheck {
+        ClaudeProfile profile;
+        DWORD status{};
+        TimePoint nextCheck;
+        unsigned int rateLimitStreak{};
+    };
+    static std::map<std::size_t, ProfileCheck> cache;
     static std::mutex cacheMutex;
     const std::size_t key = std::hash<std::string>{}(auth.token);
-    // A caller asking for the status is checking the token now, so an earlier answer will not do.
-    if (!status) {
+    unsigned int rateLimitStreak = 0;
+    {
         std::lock_guard lock(cacheMutex);
-        if (const auto found = cache.find(key); found != cache.end()) return found->second;
+        if (const auto found = cache.find(key); found != cache.end()) {
+            const auto& check = found->second;
+            if ((!status && check.status == 200) || check.nextCheck > std::chrono::system_clock::now()) {
+                if (status) *status = check.status;
+                return check.profile;
+            }
+            rateLimitStreak = check.rateLimitStreak;
+        }
     }
     const auto response = httpsGet(L"api.anthropic.com", L"/api/oauth/profile", auth.token,
                                    L"anthropic-beta: oauth-2025-04-20\r\nanthropic-version: 2023-06-01\r\n");
     if (status) *status = response.status;
-    if (response.status != 200) return {};
-    const auto account = response.body.find("\"account\"");
-    if (account == std::string::npos) return {};
     ClaudeProfile profile;
-    profile.account = jsonString(response.body, "uuid", account).value_or(std::string{});
-    profile.displayName = accountNameFromJson(response.body);
-    if (const auto organization = response.body.find("\"organization\""); organization != std::string::npos) {
-        profile.organization = jsonString(response.body, "uuid", organization).value_or(std::string{});
+    if (response.status == 200) {
+        if (const auto account = response.body.find("\"account\""); account != std::string::npos) {
+            profile.account = jsonString(response.body, "uuid", account).value_or(std::string{});
+            profile.displayName = accountNameFromJson(response.body);
+            if (const auto organization = response.body.find("\"organization\""); organization != std::string::npos) {
+                profile.organization = jsonString(response.body, "uuid", organization).value_or(std::string{});
+            }
+        }
     }
+    const auto now = std::chrono::system_clock::now();
+    const auto nextCheck = response.status == 429 ? rateLimitDeadline(now, response.retryAfter, rateLimitStreak)
+                                                   : now + std::chrono::minutes{5};
     std::lock_guard lock(cacheMutex);
-    if (cache.size() > 64) cache.clear();
-    cache[key] = profile;
+    std::erase_if(cache, [now](const auto& entry) {
+        return entry.second.status != 200 && entry.second.nextCheck < now - std::chrono::hours{24};
+    });
+    if (cache.size() > 64) {
+        std::erase_if(cache, [now](const auto& entry) { return entry.second.status == 200 && entry.second.nextCheck <= now; });
+    }
+    cache[key] = {profile, response.status, nextCheck, response.status == 429 ? rateLimitStreak + 1 : 0};
     return profile;
 }
 
@@ -2989,14 +3019,13 @@ void queryProviderUsage(std::wstring_view id, const AuthMaterial& auth, Provider
         }
         }
     }
-    settleRateLimit(snapshot, gotData, now);
+    settleRateLimit(snapshot, gotData, std::chrono::system_clock::now());
 }
 
 // Checks a login against the usage endpoint before it is adopted. An expired or rejected access token is refreshed
 // once; that rotation is passed on to the CLI files holding the token, so a working refresh also repairs the CLI.
-bool loginAccepted(std::wstring_view id, const ProviderSnapshot& shape, AuthMaterial& auth) {
+bool loginAccepted(std::wstring_view id, ProviderSnapshot& probe, AuthMaterial& auth) {
     if (auth.token.empty() && auth.refreshToken.empty()) return false;
-    ProviderSnapshot probe = shape;
     const auto now = std::chrono::system_clock::now();
     DWORD status = 0;
     std::string error;
@@ -3005,6 +3034,7 @@ bool loginAccepted(std::wstring_view id, const ProviderSnapshot& shape, AuthMate
     if (!auth.token.empty() && !accessTokenNeedsRefresh(auth)) {
         queryProviderUsage(id, auth, probe, now, std::nullopt, 100.0, status, error, gotData, rejected);
         if (!rejected) return true;
+        if (providerRateLimited(probe, std::chrono::system_clock::now())) return false;
     }
     if (!refreshOAuth(id, auth)) return false;
     queryProviderUsage(id, auth, probe, now, std::nullopt, 100.0, status, error, gotData, rejected);
@@ -3012,8 +3042,10 @@ bool loginAccepted(std::wstring_view id, const ProviderSnapshot& shape, AuthMate
 }
 
 // usageRateLimited still maintains the credential (refresh, CLI adoption and sync) but does not ask for usage.
+template <typename NotifyRateLimit>
 void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, ProviderSnapshot& snapshot,
-                        TimePoint now, std::optional<double> threshold, double barFull, bool usageRateLimited = false) {
+                        TimePoint now, std::optional<double> threshold, double barFull, bool usageRateLimited,
+                        NotifyRateLimit notifyRateLimit) {
     const auto slotMarker = credentialId.find(L"/account-");
     const std::wstring providerStorage = slotMarker == std::wstring_view::npos
         ? std::wstring(credentialId) : std::wstring(credentialId.substr(0, slotMarker));
@@ -3031,12 +3063,22 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
     std::string lastError;
     bool gotData = false;
     bool authenticationRejected = false;
+    const auto readUsage = [&](const AuthMaterial& login, bool newLogin = false) {
+        if (providerRateLimited(snapshot, std::chrono::system_clock::now()) && !newLogin) return;
+        const auto previousDeadline = snapshot.rateLimitedUntil;
+        queryProviderUsage(id, login, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+        if (snapshot.rateLimitedUntil && snapshot.rateLimitedUntil != previousDeadline) {
+            lastStatus = 429;
+            markUsageRateLimited(snapshot, id);
+            notifyRateLimit(snapshot);
+        }
+    };
     // An expired token whose refresh token was rejected needs a sign-in. Usage can't show that: its endpoint may
     // answer 429 before it looks at the token.
     if (!refreshed && accessTokenNeedsRefresh(auth) && refreshTokenRejected(credentialId, auth)) {
         authenticationRejected = true;
     } else if (!usageRateLimited || adoptedLogin) {
-        queryProviderUsage(id, auth, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+        readUsage(auth, adoptedLogin);
     }
     // While usage answers 429 a revoked Claude token looks merely stale. The profile endpoint still tells them apart;
     // only 401 counts, since a token without the profile scope gets 403 and still works.
@@ -3050,13 +3092,18 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
         for (auto& metric : snapshot.metrics) {
             if (metricFetchable(id, metric.kind) && metric.state != MetricState::Current) metric.state = MetricState::Refreshing;
         }
-        queryProviderUsage(id, auth, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+        readUsage(auth, true);
     }
     if (authenticationRejected && !refreshed && refreshOAuth(credentialId, auth)) {
         for (auto& metric : snapshot.metrics) {
             if (metricFetchable(id, metric.kind) && metric.state != MetricState::Current) metric.state = MetricState::Refreshing;
         }
-        queryProviderUsage(id, auth, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+        if (providerRateLimited(snapshot, std::chrono::system_clock::now())) {
+            authenticationRejected = false;
+            lastStatus = 429;
+        } else {
+            readUsage(auth);
+        }
     }
     if (authenticationRejected && slotMarker == std::wstring_view::npos && !managedAccounts(id)) {
         // The CLI file and the stored copy can diverge; one may hold a token the provider has since invalidated.
@@ -3068,10 +3115,11 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
             const bool differs = alt.token != auth.token || alt.refreshToken != auth.refreshToken;
             if (!differs || (alt.token.empty() && alt.refreshToken.empty())) continue;
             if (alt.token.empty() || accessTokenNeedsRefresh(alt)) continue; // never rotate a refresh token speculatively
+            if (providerRateLimited(snapshot, std::chrono::system_clock::now())) continue;
             for (auto& metric : snapshot.metrics) {
                 if (metricFetchable(id, metric.kind) && metric.state != MetricState::Current) metric.state = MetricState::Refreshing;
             }
-            queryProviderUsage(id, alt, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+            readUsage(alt);
             if (!authenticationRejected) {
                 saveAuth(credentialId, alt);
                 auth = alt;
@@ -3097,7 +3145,7 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
                 for (auto& metric : snapshot.metrics) {
                     if (metricFetchable(id, metric.kind) && metric.state != MetricState::Current) metric.state = MetricState::Refreshing;
                 }
-                queryProviderUsage(id, login, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+                readUsage(login, true);
                 if (!authenticationRejected) {
                     saveAuth(credentialId, login);
                     auth = login;
@@ -3112,9 +3160,9 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
     if (slotMarker == std::wstring_view::npos && !authenticationRejected && (gotData || usageRateLimited || lastStatus == 429)
         && syncSelectedAccountToCli(credentialId, id, slot, auth, gotData) && !gotData) {
         // A new login gets one usage read of its own, so its numbers appear as soon as the provider allows.
-        queryProviderUsage(id, auth, snapshot, now, threshold, barFull, lastStatus, lastError, gotData, authenticationRejected);
+        readUsage(auth, true);
     }
-    if (usageRateLimited) {
+    if (usageRateLimited || lastStatus == 429) {
         // No read marked these as refreshing, so settle them here. A login that recovered stops being orange.
         if (lastStatus == 0) lastStatus = 429;
         for (auto& metric : snapshot.metrics) {
@@ -3206,6 +3254,15 @@ std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snaps
         if (const auto marker = metric.allowanceHistory.marker(now); marker.fraction) {
             text += std::format(L"60 min ago: {:.0f}% remaining\r\n", *marker.fraction * 100.0);
         }
+        const auto midnight = timePointOnLocalDay(localCivilDay(now), 0, 0);
+        if (const auto marker = metric.allowanceHistory.startOfDayMarker(midnight, now)) {
+            if (marker->firstReadingAt) {
+                text += std::format(L"Start of day (first reading {}): {:.0f}% remaining\r\n",
+                                    formatTime(marker->firstReadingAt), marker->fraction * 100.0);
+            } else {
+                text += std::format(L"Start of day: {:.0f}% remaining\r\n", marker->fraction * 100.0);
+            }
+        }
     } else if (metric.remaining) {
         text += std::format(L"{}{:.2f} remaining\r\n", wide(metric.currency), *metric.remaining);
     }
@@ -3213,8 +3270,10 @@ std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snaps
         text += (*metric.resetAt <= now ? L"Reset passed: " : L"Resets: ") + formatTime(metric.resetAt) + L"\r\n";
     }
     if (snapshot.lastSuccessfulRefresh) text += L"Last refreshed: " + formatTime(snapshot.lastSuccessfulRefresh) + L"\r\n";
+    if (metric.lastDrawdownAt) text += L"Last usage increase seen: " + formatTime(metric.lastDrawdownAt) + L"\r\n";
     text += L"Status: " + stateName(metric.state);
     if (!metric.diagnostic.empty()) text += L"\r\n" + wide(metric.diagnostic);
+    if (providerRateLimited(snapshot, now)) text += L"\r\nUsage checks resume after " + formatTime(snapshot.rateLimitedUntil);
     if (metric.state == MetricState::AuthenticationRequired) text += L"\r\nClick to reconnect.";
     return text;
 }
@@ -3469,6 +3528,35 @@ void restoredMetricDiagnostic(Metric& metric) {
     if (metric.payAsYouGo) metric.diagnostic += " Pay-as-you-go covers usage past this included allowance.";
 }
 
+void saveUsageCooldown(std::wstring_view id, DWORD slot, const ProviderSnapshot& snapshot) {
+    const auto base = accountSettingFor(id, slot);
+    const auto deadline = base + L".UsageRetryUnix";
+    const auto streak = base + L".UsageRateLimitStreak";
+    if (snapshot.rateLimitedUntil) {
+        const auto seconds = std::chrono::ceil<std::chrono::seconds>(*snapshot.rateLimitedUntil).time_since_epoch().count();
+        writeQword(deadline.c_str(), static_cast<ULONGLONG>(seconds));
+        writeDword(streak.c_str(), snapshot.rateLimitStreak);
+    } else {
+        deleteSetting(deadline.c_str());
+        deleteSetting(streak.c_str());
+    }
+}
+
+void restoreUsageCooldown(ProviderSnapshot& snapshot, std::wstring_view id, DWORD slot) {
+    using namespace std::chrono;
+    const auto base = accountSettingFor(id, slot);
+    if (const auto stored = readQword((base + L".UsageRetryUnix").c_str())) {
+        const auto maximum = static_cast<ULONGLONG>(floor<seconds>(TimePoint::max()).time_since_epoch().count());
+        snapshot.rateLimitedUntil = *stored > maximum ? TimePoint::max() : TimePoint{seconds{*stored}};
+    } else {
+        snapshot.rateLimitedUntil.reset();
+    }
+    snapshot.rateLimitStreak = readDword((base + L".UsageRateLimitStreak").c_str(), 0);
+    if (providerRateLimited(snapshot, system_clock::now()) && !providerAuthenticationFailed(snapshot)) {
+        markUsageRateLimited(snapshot, id);
+    }
+}
+
 // Credit stores a currency code. A plan window stores its own unit ("%", "requests", "credits", or a currency symbol).
 void restoreMetricUnit(Metric& metric, const std::wstring& prefix) {
     metric.payAsYouGo = readDword((prefix + L".Payg").c_str(), 0) != 0;
@@ -3525,11 +3613,8 @@ void App::seedMonitorAccounts(Provider& provider) {
             row.snapshot = provider.snapshot;
         } else {
             row.snapshot = provider.snapshot;
-            // A rate limit belongs to one account and stays on it across a reseed.
             const auto previous = std::ranges::find_if(provider.monitorAccounts, [slot](const MonitorAccount& known) { return known.slot == slot; });
             const bool known = previous != provider.monitorAccounts.end();
-            row.snapshot.rateLimitedUntil = known ? previous->snapshot.rateLimitedUntil : std::nullopt;
-            row.snapshot.rateLimitStreak = known ? previous->snapshot.rateLimitStreak : 0U;
             row.snapshot.id = utf8(accountKey(provider.definition.id, slot));
             for (std::size_t i = 0; i < row.snapshot.metrics.size() && i < provider.definition.capabilities.size(); ++i) {
                 const auto kind = provider.definition.capabilities[i];
@@ -3542,9 +3627,12 @@ void App::seedMonitorAccounts(Provider& provider) {
             }
             restoreAccountSnapshot(row.snapshot, provider.definition.id, slot);
         }
+        restoreUsageCooldown(row.snapshot, provider.definition.id, slot);
         rows.push_back(std::move(row));
     }
     provider.monitorAccounts = std::move(rows);
+    const auto selected = std::ranges::find(provider.monitorAccounts, active, &MonitorAccount::slot);
+    if (selected != provider.monitorAccounts.end()) provider.snapshot = selected->snapshot;
 }
 
 std::vector<MonitorAccount> monitorRowsFor(const Provider& provider) {
@@ -4213,7 +4301,13 @@ void App::renderMonitorBitmap() {
     bool any = false;
     const ULONGLONG nowTick = GetTickCount64();
     const auto now = std::chrono::system_clock::now();
+    const auto today = localCivilDay(now);
+    const auto midnight = timePointOnLocalDay(today, 0, 0);
+    const auto nextMidnight = timePointOnLocalDay(shiftCivilDay(today, 1), 0, 0);
     std::optional<TimePoint> nextMarkerUpdate;
+    const auto scheduleMarkerUpdate = [&](TimePoint changeAt) {
+        if (!nextMarkerUpdate || changeAt < *nextMarkerUpdate) nextMarkerUpdate = changeAt;
+    };
     bool fading = false;
     for (std::size_t providerIndex = 0; providerIndex < providers_.size(); ++providerIndex) {
         const auto& provider = providers_[providerIndex];
@@ -4281,19 +4375,25 @@ void App::renderMonitorBitmap() {
                 FillRect(mem, &fill, color);
                 DeleteObject(color);
             }
-            const auto marker = metric.allowanceHistory.marker(now);
-            if (marker.fraction) {
-                const LONG x = std::clamp(bar.left + static_cast<LONG>(std::lround((bar.right - bar.left) * *marker.fraction)),
+            const auto drawMarker = [&](double fraction, LONG top, LONG bottom, COLORREF color) {
+                const LONG x = std::clamp(bar.left + static_cast<LONG>(std::lround((bar.right - bar.left) * fraction)),
                                           bar.left + s, bar.right - s);
-                RECT outline{x - s, bar.top - s, x + s, bar.bottom + s};
+                RECT outline{x - s, top - s / 2, x + s, bottom + s / 2};
                 FillRect(mem, &outline, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                RECT tick{x - s / 2, bar.top - s / 2, x - s / 2 + s, bar.bottom + s / 2};
-                HBRUSH markerBrush = CreateSolidBrush(shade(RGB(248, 250, 252)));
+                RECT tick{x - s / 2, top, x - s / 2 + s, bottom};
+                HBRUSH markerBrush = CreateSolidBrush(shade(color));
                 FillRect(mem, &tick, markerBrush);
                 DeleteObject(markerBrush);
+            };
+            const auto marker = metric.allowanceHistory.marker(now);
+            if (marker.fraction) {
+                drawMarker(*marker.fraction, bar.top - s / 2, bar.bottom + s / 2, RGB(248, 250, 252));
             }
-            if (marker.nextUpdate && (!nextMarkerUpdate || *marker.nextUpdate < *nextMarkerUpdate)) {
-                nextMarkerUpdate = marker.nextUpdate;
+            if (marker.nextUpdate) scheduleMarkerUpdate(*marker.nextUpdate);
+            if (const auto dayMarker = metric.allowanceHistory.startOfDayMarker(midnight, now)) {
+                // Keep the white tick visible below the blue tick when their positions coincide.
+                drawMarker(dayMarker->fraction, bar.top - 2 * s, bar.top + 2 * s, kDayMarker);
+                scheduleMarkerUpdate(nextMidnight);
             }
             y += 13;
         }
@@ -4378,6 +4478,13 @@ struct RefreshResult {
     std::vector<DailyTokens> importedDays;
     CivilDay importedFrom{};
     bool usageRateLimited{false};
+};
+
+struct UsageRateLimitNotice {
+    std::size_t index;
+    DWORD slot;
+    TimePoint until;
+    unsigned int streak;
 };
 
 struct SessionScanResult {
@@ -4529,7 +4636,12 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
             const std::string storedLogin = usageLimited ? storedTokenChain(provider.definition.id).current : std::string{};
             AuthMaterial auth = isActive ? loadAuth(provider.definition.id) : loadStoredAuth(accountKey(provider.definition.id, account.slot));
             // loadAuth adopted a newer CLI login, which gets one usage read of its own.
-            if (usageLimited && tokenFingerprint(auth.refreshToken) != storedLogin) usageLimited = false;
+            if (usageLimited && !storedLogin.empty() && !auth.refreshToken.empty()
+                && tokenFingerprint(auth.refreshToken) != storedLogin) {
+                usageLimited = false;
+                account.snapshot.rateLimitedUntil.reset();
+                account.snapshot.rateLimitStreak = 0;
+            }
             if (auth.token.empty()) {
                 for (auto& metric : account.snapshot.metrics) {
                     if (metricFetchable(provider.definition.id, metric.kind)) {
@@ -4556,7 +4668,10 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
         const auto now = std::chrono::system_clock::now();
         for (auto& request : requests) {
             fetchProviderUsage(request.credentialId, request.auth, request.snapshot, now, request.thresholdCents / 100.0,
-                               request.barFullCents / 100.0, request.usageRateLimited);
+                               request.barFullCents / 100.0, request.usageRateLimited, [&](const ProviderSnapshot& snapshot) {
+                auto* notice = new UsageRateLimitNotice{request.index, request.slot, *snapshot.rateLimitedUntil, snapshot.rateLimitStreak};
+                if (!PostMessageW(trayWindow_, kUsageRateLimitedMessage, 0, reinterpret_cast<LPARAM>(notice))) delete notice;
+            });
             const bool openai = request.credentialId == L"openai" || request.credentialId.rfind(L"openai/account-", 0) == 0;
             const bool usageReady = std::ranges::any_of(request.snapshot.metrics, [](const Metric& metric) {
                 return metric.state == MetricState::Current;
@@ -4978,7 +5093,10 @@ void App::connectProvider() {
 
     if (chosen == kUseCli) {
         AuthMaterial cli = loadCliAuth(provider.definition.id);
-        const bool accepted = loginAccepted(provider.definition.id, provider.snapshot, cli);
+        ProviderSnapshot probe = provider.snapshot;
+        probe.rateLimitedUntil.reset();
+        probe.rateLimitStreak = 0;
+        const bool accepted = loginAccepted(provider.definition.id, probe, cli);
         // Two slots sharing one login strand each other: whichever refreshes first consumes the other's refresh token.
         if (accepted) {
             const auto owner = otherSlotWithIdentity(provider.definition.id, activeAccount(provider.definition.id),
@@ -4996,6 +5114,11 @@ void App::connectProvider() {
         if (saved) {
             bindSelectedSlotToLogin(provider.definition.id, cli);
             clearSelectedUsageState(provider);
+            if (probe.rateLimitedUntil) {
+                saveUsageCooldown(provider.definition.id, activeAccount(provider.definition.id), probe);
+                seedMonitorAccounts(provider);
+                updateAll();
+            }
         }
         SecureZeroMemory(cli.token.data(), cli.token.size());
         SecureZeroMemory(cli.refreshToken.data(), cli.refreshToken.size());
@@ -5088,12 +5211,15 @@ void App::connectProvider() {
 void App::clearSelectedUsageState(Provider& provider) {
     const DWORD active = activeAccount(provider.definition.id);
     provider.snapshot.rateLimitedUntil.reset();
+    provider.snapshot.rateLimitStreak = 0;
+    saveUsageCooldown(provider.definition.id, active, provider.snapshot);
     if (provider.snapshot.id == utf8(active ? accountKey(provider.definition.id, active) : provider.definition.id)) {
         for (auto& metric : provider.snapshot.metrics) metric.allowanceHistory = {};
     }
     for (auto& account : provider.monitorAccounts) {
         if (account.slot != active) continue;
         account.snapshot.rateLimitedUntil.reset();
+        account.snapshot.rateLimitStreak = 0;
         for (auto& metric : account.snapshot.metrics) metric.allowanceHistory = {};
     }
 }
@@ -6167,6 +6293,20 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (message) {
+    case kUsageRateLimitedMessage: {
+        std::unique_ptr<UsageRateLimitNotice> notice(reinterpret_cast<UsageRateLimitNotice*>(lParam));
+        if (notice->index >= providers_.size()) return 0;
+        auto& provider = providers_[notice->index];
+        const auto row = std::ranges::find(provider.monitorAccounts, notice->slot, &MonitorAccount::slot);
+        if (row == provider.monitorAccounts.end()) return 0;
+        row->snapshot.rateLimitedUntil = notice->until;
+        row->snapshot.rateLimitStreak = notice->streak;
+        markUsageRateLimited(row->snapshot, provider.definition.id);
+        saveUsageCooldown(provider.definition.id, notice->slot, row->snapshot);
+        if (notice->slot == activeAccount(provider.definition.id)) provider.snapshot = row->snapshot;
+        updateAll();
+        return 0;
+    }
     case kSessionLogMessage: {
         std::unique_ptr<SessionScanResult> completed(reinterpret_cast<SessionScanResult*>(lParam));
         if (!completed->scanned) return 0;
@@ -6218,6 +6358,7 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 provider.snapshot = result.snapshot;
             }
             if (row != provider.monitorAccounts.end()) row->snapshot = result.snapshot;
+            saveUsageCooldown(provider.definition.id, result.slot, result.snapshot);
             for (const auto& metric : result.snapshot.metrics) {
                 const std::wstring prefix = accountSettingFor(provider.definition.id, result.slot) + L"." + std::to_wstring(static_cast<int>(metric.kind));
                 // The provider no longer reports this limit, so an old value must not come back after a restart.
