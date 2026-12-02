@@ -177,6 +177,77 @@ std::optional<std::pair<std::size_t, std::size_t>> nestedObject(std::string_view
     return std::pair{open, *close};
 }
 
+// Grok CLI 1.0.9x keeps each sign-in as {"<issuer>::<client id>": {"key": ..., "refresh_token": ..., "expires_at": "<RFC 3339>"}}.
+// Older builds (and HypeLimits) wrote access_token/refresh_token at the root. Prefers the auth.x.ai entry.
+std::optional<std::pair<std::size_t, std::size_t>> grokLoginEntry(std::string_view json, std::size_t root) {
+    const auto rootClose = matchingBrace(json, root);
+    if (!rootClose) return std::nullopt;
+    std::optional<std::pair<std::size_t, std::size_t>> found;
+    int depth = 0;
+    for (std::size_t i = root + 1; i < *rootClose;) {
+        if (json[i] == '"') {
+            const auto keyEnd = skipJsonString(json, i);
+            if (depth == 0) {
+                const auto name = json.substr(i + 1, keyEnd - i - 2);
+                const auto colon = skipWs(json, keyEnd);
+                if (colon < *rootClose && json[colon] == ':') {
+                    const auto open = skipWs(json, colon + 1);
+                    if (open < *rootClose && json[open] == '{') {
+                        const auto close = matchingBrace(json, open);
+                        if (!close) return found;
+                        if (findDepth1Key(json, open, *close, "key") && name.find("::") != std::string_view::npos) {
+                            if (name.starts_with("https://auth.x.ai::")) return std::pair{open, *close};
+                            if (!found) found = std::pair{open, *close};
+                        }
+                        i = *close + 1;
+                        continue;
+                    }
+                }
+            }
+            i = keyEnd;
+            continue;
+        }
+        if (json[i] == '{' || json[i] == '[') ++depth;
+        else if (json[i] == '}' || json[i] == ']') --depth;
+        ++i;
+    }
+    return found;
+}
+
+std::optional<std::int64_t> timestampMs(std::string_view json, std::string_view key, std::size_t start) {
+    const auto text = jsonString(json, key, start);
+    if (!text) return std::nullopt;
+    const auto at = parseTimestamp(*text);
+    if (!at) return std::nullopt;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at->time_since_epoch()).count();
+    // parseTimestamp keeps whole seconds; keep the milliseconds so a written-back value reads back unchanged.
+    if (const auto t = text->find('T'); t != std::string::npos) {
+        if (const auto dot = text->find('.', t); dot != std::string::npos) {
+            int fraction = 0;
+            int digits = 0;
+            for (std::size_t i = dot + 1; i < text->size() && digits < 3 && std::isdigit(static_cast<unsigned char>((*text)[i])); ++i, ++digits) {
+                fraction = fraction * 10 + ((*text)[i] - '0');
+            }
+            for (; digits < 3; ++digits) fraction *= 10;
+            ms += fraction;
+        }
+    }
+    return ms;
+}
+
+std::string rfc3339Ms(std::int64_t ms) {
+    const std::time_t seconds = static_cast<std::time_t>(ms / 1000);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &seconds);
+#else
+    gmtime_r(&seconds, &utc);
+#endif
+    char rendered[32]{};
+    std::strftime(rendered, sizeof(rendered), "%Y-%m-%dT%H:%M:%S", &utc);
+    return std::format("{}.{:03}Z", rendered, static_cast<int>(((ms % 1000) + 1000) % 1000));
+}
+
 std::string ensureNestedObject(std::string json, std::size_t parentOpen, std::string_view key) {
     if (nestedObject(json, parentOpen, key)) return json;
     return setObjectField(std::move(json), parentOpen, key, "{}");
@@ -517,6 +588,20 @@ TokenRecord parseCliTokenRecord(CliCredentialFormat format, std::string_view jso
         }
         return record;
     }
+    if (format == CliCredentialFormat::GrokAuth) {
+        if (const auto entry = grokLoginEntry(json, root)) {
+            const auto object = json.substr(entry->first, entry->second - entry->first + 1);
+            TokenRecord record;
+            record.accessToken = jsonString(object, "key", 0).value_or("");
+            record.refreshToken = jsonString(object, "refresh_token", 0).value_or("");
+            record.teamId = jsonString(object, "team_id", 0).value_or("");
+            record.expiresAtMs = timestampMs(object, "expires_at", 0);
+            if (!record.expiresAtMs) record.expiresAtMs = parseExpiryMs(object, 0);
+            // create_time is when the CLI signed in or last refreshed, so it orders this login against others.
+            record.observedAtMs = timestampMs(object, "create_time", 0);
+            return record;
+        }
+    }
     return parseFromObject(json, root);
 }
 
@@ -665,6 +750,18 @@ std::string mergeCliCredentialJson(CliCredentialFormat format, std::string_view 
                 std::strftime(rendered, sizeof(rendered), "%Y-%m-%dT%H:%M:%SZ", &utc);
                 json = setStringField(std::move(json), nested->first, "expiry", rendered);
             }
+            return json;
+        }
+    }
+    if (format == CliCredentialFormat::GrokAuth) {
+        if (const auto entry = grokLoginEntry(json, root)) {
+            // Keep the CLI's own layout and profile fields; only the token fields change.
+            const auto open = entry->first;
+            json = setStringField(std::move(json), open, "key", winner.accessToken);
+            json = setStringField(std::move(json), open, "refresh_token", winner.refreshToken);
+            if (winner.expiresAtMs) json = setStringField(std::move(json), open, "expires_at", rfc3339Ms(*winner.expiresAtMs));
+            if (winner.observedAtMs) json = setStringField(std::move(json), open, "create_time", rfc3339Ms(*winner.observedAtMs));
+            if (!winner.teamId.empty()) json = setStringField(std::move(json), open, "team_id", winner.teamId);
             return json;
         }
     }

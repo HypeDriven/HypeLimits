@@ -84,11 +84,17 @@ constexpr UINT_PTR kPollTimer = 1;
 constexpr UINT_PTR kFlashTimer = 2;
 constexpr UINT_PTR kActivityTimer = 3;
 constexpr UINT kActivityTimerMs = 2000;
+constexpr UINT_PTR kTrayRetryTimer = 4;
+constexpr UINT kTrayRetryTimerMs = 5000;
 constexpr ULONGLONG kResetFlashMs = 2000;
 constexpr COLORREF kResetRowBackground = RGB(36, 214, 78);
 constexpr COLORREF kResetRowText = RGB(255, 255, 255);
 constexpr COLORREF kResetRowTrack = RGB(18, 118, 42);
 constexpr COLORREF kResetRowFill = RGB(196, 255, 168);
+constexpr COLORREF kAlarmRowBackground = RGB(214, 36, 48);
+constexpr COLORREF kAlarmRowText = RGB(255, 255, 255);
+constexpr COLORREF kAlarmRowTrack = RGB(118, 18, 28);
+constexpr COLORREF kAlarmRowFill = RGB(255, 176, 168);
 constexpr int kMonitorLogicalMinWidth = 196;
 constexpr int kMonitorMinWindowWidth = 140;
 constexpr int kMonitorResizeEdge = 8;
@@ -3118,6 +3124,7 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
         }
     }
     finishRefresh(snapshot, gotData, authenticationRejected, lastStatus, lastError);
+    for (auto& metric : snapshot.metrics) metric.recordAllowanceReading(now);
 }
 
 std::wstring kindName(MetricKind kind) {
@@ -3146,12 +3153,29 @@ std::wstring stateName(MetricState state) {
 
 std::wstring formatTime(const std::optional<TimePoint>& value) {
     if (!value) return L"Unknown";
-    const std::time_t raw = std::chrono::system_clock::to_time_t(*value);
-    std::tm local{};
-    localtime_s(&local, &raw);
-    wchar_t output[80]{};
-    wcsftime(output, std::size(output), L"%x %X", &local);
-    return output;
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(value->time_since_epoch()).count();
+    if (seconds < 0) return L"Unknown";
+    // FILETIME is 100-nanosecond ticks since 1601-01-01 UTC.
+    constexpr unsigned long long kFileTimeEpoch = 11644473600ULL;
+    ULARGE_INTEGER ticks{};
+    ticks.QuadPart = (static_cast<unsigned long long>(seconds) + kFileTimeEpoch) * 10000000ULL;
+    FILETIME file{};
+    file.dwLowDateTime = ticks.LowPart;
+    file.dwHighDateTime = ticks.HighPart;
+    SYSTEMTIME utc{};
+    if (!FileTimeToSystemTime(&file, &utc)) return L"Unknown";
+    DYNAMIC_TIME_ZONE_INFORMATION zone{};
+    SYSTEMTIME local{};
+    // The PC's time zone, including its daylight-saving rules. The TZ environment variable is not consulted.
+    const bool converted = GetDynamicTimeZoneInformation(&zone) != TIME_ZONE_ID_INVALID
+        && SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &local);
+    if (!converted && !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return L"Unknown";
+    wchar_t date[64]{};
+    wchar_t clock[64]{};
+    const int dateLength = GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, date, static_cast<int>(std::size(date)), nullptr);
+    const int timeLength = GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, nullptr, clock, static_cast<int>(std::size(clock)));
+    if (dateLength > 1 && timeLength > 1) return std::wstring(date) + L" " + clock;
+    return std::format(L"{:04}-{:02}-{:02} {:02}:{:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond);
 }
 
 COLORREF lerpColor(COLORREF from, COLORREF to, double activity) {
@@ -3171,6 +3195,7 @@ COLORREF remainingColor(double remaining, double activity = 0.0) {
 
 std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snapshot, const Metric& metric, DWORD slot) {
     std::wstring text = provider.definition.name + L" — " + accountLabel(provider.definition.id, slot) + L" — " + metricTitle(provider.definition.id, metric.kind) + L"\r\n";
+    const auto now = std::chrono::system_clock::now();
     if (metric.used && metric.capacity) {
         text += std::format(L"{:.0f} / {:.0f} {} used\r\n", *metric.used, *metric.capacity, wide(metric.unit));
     }
@@ -3178,11 +3203,14 @@ std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snaps
         text += std::format(L"{}{:.2f} remaining\r\n", wide(metric.currency), *metric.remaining);
     } else if (const auto fraction = metric.remainingFraction()) {
         text += std::format(L"{:.0f}% remaining\r\n", *fraction * 100.0);
+        if (const auto marker = metric.allowanceHistory.marker(now); marker.fraction) {
+            text += std::format(L"60 min ago: {:.0f}% remaining\r\n", *marker.fraction * 100.0);
+        }
     } else if (metric.remaining) {
         text += std::format(L"{}{:.2f} remaining\r\n", wide(metric.currency), *metric.remaining);
     }
     if (metric.resetAt) {
-        text += (*metric.resetAt <= std::chrono::system_clock::now() ? L"Reset passed: " : L"Resets: ") + formatTime(metric.resetAt) + L"\r\n";
+        text += (*metric.resetAt <= now ? L"Reset passed: " : L"Resets: ") + formatTime(metric.resetAt) + L"\r\n";
     }
     if (snapshot.lastSuccessfulRefresh) text += L"Last refreshed: " + formatTime(snapshot.lastSuccessfulRefresh) + L"\r\n";
     text += L"Status: " + stateName(metric.state);
@@ -3237,7 +3265,7 @@ private:
     void addAccount();
     void showAccountMenu(std::size_t index, POINT screen);
     bool selectAccount(std::size_t index, DWORD slot, bool interactive = true);
-    void clearSelectedRateLimit(Provider& provider);
+    void clearSelectedUsageState(Provider& provider);
     bool rotateAccounts();
     void reloadCliConnections();
     bool attemptAutoReauth(std::size_t index);
@@ -3252,14 +3280,16 @@ private:
     void renderActivityBitmap();
     void destroyActivityBitmap();
     void syncActivityWindowSize();
-    void installTrayIcon();
     void updateTrayIcon();
     HICON createGaugeIcon(std::optional<double> remaining);
     void activateTooltip(POINT clientPoint);
     void playWarning();
     void playReset();
+    void playAlarm();
     void playTone(bool reset);
-    void startRowFlash(const std::string& providerId);
+    short* beginSound(int sampleRate, int samples);
+    enum class RowFlash { Reset, Alarm };
+    void startRowFlash(const std::string& providerId, RowFlash kind);
     void tickRowFlashes();
     void persistGoogleClientSecretField();
     void syncGoogleSecretControls();
@@ -3355,6 +3385,7 @@ private:
     int activityResizeStartWidth_{};
     ResizeEdge activityResizeEdge_{ResizeEdge::None};
     std::vector<ULONGLONG> rowFlashUntil_;
+    std::vector<char> rowFlashAlarm_;
     std::vector<unsigned char> soundBuffer_;
     std::jthread refreshThread_;
     std::atomic_bool refreshing_{false};
@@ -3501,7 +3532,13 @@ void App::seedMonitorAccounts(Provider& provider) {
             row.snapshot.rateLimitStreak = known ? previous->snapshot.rateLimitStreak : 0U;
             row.snapshot.id = utf8(accountKey(provider.definition.id, slot));
             for (std::size_t i = 0; i < row.snapshot.metrics.size() && i < provider.definition.capabilities.size(); ++i) {
-                row.snapshot.metrics[i] = initialMetric(provider.definition.id, provider.definition.capabilities[i]);
+                const auto kind = provider.definition.capabilities[i];
+                auto& metric = row.snapshot.metrics[i];
+                metric = initialMetric(provider.definition.id, kind);
+                if (known) {
+                    const auto prior = std::ranges::find(previous->snapshot.metrics, kind, &Metric::kind);
+                    if (prior != previous->snapshot.metrics.end()) metric.allowanceHistory = prior->allowanceHistory;
+                }
             }
             restoreAccountSnapshot(row.snapshot, provider.definition.id, slot);
         }
@@ -3631,8 +3668,9 @@ bool App::initialize(HINSTANCE instance) {
     if (!RegisterClassExW(&floatingClass) || !RegisterClassExW(&optionsClass) || !RegisterClassExW(&activityClass)
         || !RegisterClassExW(&trayClass)) return false;
 
-    trayWindow_ = CreateWindowExW(0, trayClass.lpszClassName, kAppName, 0, 0, 0, 0, 0,
-                                  HWND_MESSAGE, nullptr, instance_, this);
+    // Explorer broadcasts TaskbarCreated to top-level windows.
+    trayWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, trayClass.lpszClassName, kAppName, WS_POPUP, 0, 0, 0, 0,
+                                  nullptr, nullptr, instance_, this);
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
     NotifyIpInterfaceChange(AF_UNSPEC, networkChangedCallback, this, FALSE, &networkNotification_);
     const int x = static_cast<int>(readDword(L"MonitorX", 30));
@@ -3657,7 +3695,7 @@ bool App::initialize(HINSTANCE instance) {
     RECT optionsClient{};
     GetClientRect(optionsWindow_, &optionsClient);
     layoutOptions(optionsClient.right, optionsClient.bottom);
-    installTrayIcon();
+    updateTrayIcon();
 
     if (!readDword(L"FirstRunComplete", 0)) {
         const int answer = MessageBoxW(optionsWindow_, L"Would you like HypeLimits to start automatically when you log in?\n\nYou can change this later in Options.",
@@ -4174,21 +4212,27 @@ void App::renderMonitorBitmap() {
     int y = 8;
     bool any = false;
     const ULONGLONG nowTick = GetTickCount64();
+    const auto now = std::chrono::system_clock::now();
+    std::optional<TimePoint> nextMarkerUpdate;
+    bool fading = false;
     for (std::size_t providerIndex = 0; providerIndex < providers_.size(); ++providerIndex) {
         const auto& provider = providers_[providerIndex];
         const auto rows = monitorRowsFor(provider);
         const DWORD selectedSlot = activeAccount(provider.definition.id);
-        const bool flashing = providerIndex < rowFlashUntil_.size() && rowFlashUntil_[providerIndex] > nowTick;
+        const bool providerFlashing = providerIndex < rowFlashUntil_.size() && rowFlashUntil_[providerIndex] > nowTick;
+        const bool alarmFlash = providerFlashing && providerIndex < rowFlashAlarm_.size() && rowFlashAlarm_[providerIndex];
         for (const auto& account : rows) {
         if (!monitorIncludesProvider(account.snapshot)) continue;
         any = true;
+        // A low-balance alarm tints only the selected account. A reset still tints every row of that provider.
+        const bool flashing = providerFlashing && (!alarmFlash || account.slot == selectedSlot);
         const bool authFailed = !flashing && providerAuthenticationFailed(account.snapshot);
-        const auto now = std::chrono::system_clock::now();
         double activity = 0.0;
         for (const auto& metric : account.snapshot.metrics) {
             if (!metric.visibleOnMonitor()) continue;
             activity = std::max(activity, usageActivityBrightness(metric.lastDrawdownAt, now));
         }
+        fading = fading || activity > 0.0;
         const bool idle = !flashing && !authFailed && account.slot != selectedSlot && activity <= 0.0;
         auto shade = [idle](COLORREF color) { return idle ? lerpColor(color, kMonitorBackground, kIdleAccountDim) : color; };
         int rowBottom = y + 20;
@@ -4200,10 +4244,10 @@ void App::renderMonitorBitmap() {
         rowBottom += 6;
         if (flashing) {
             RECT row = scaled({0, y - 1, logicalWidth_, rowBottom - 1});
-            HBRUSH tint = CreateSolidBrush(kResetRowBackground);
+            HBRUSH tint = CreateSolidBrush(alarmFlash ? kAlarmRowBackground : kResetRowBackground);
             FillRect(mem, &row, tint);
             DeleteObject(tint);
-            SetTextColor(mem, kResetRowText);
+            SetTextColor(mem, alarmFlash ? kAlarmRowText : kResetRowText);
         } else if (authFailed) {
             RECT row = scaled({0, y - 1, logicalWidth_, rowBottom - 1});
             HBRUSH tint = CreateSolidBrush(kAuthRowBackground);
@@ -4226,15 +4270,30 @@ void App::renderMonitorBitmap() {
             RECT labelRect = scaled({12, y - 3, wideLabel ? 58 : 28, y + 12});
             DrawTextW(mem, label, -1, &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
             RECT bar = scaled({wideLabel ? 62 : 30, y, logicalWidth_ - 12, y + 6});
-            HBRUSH track = CreateSolidBrush(flashing ? kResetRowTrack : (authFailed ? kAuthRowTrack : shade(lerpColor(RGB(46, 48, 56), RGB(78, 82, 94), activity))));
+            HBRUSH track = CreateSolidBrush(flashing ? (alarmFlash ? kAlarmRowTrack : kResetRowTrack) : (authFailed ? kAuthRowTrack : shade(lerpColor(RGB(46, 48, 56), RGB(78, 82, 94), activity))));
             FillRect(mem, &bar, track);
             DeleteObject(track);
             if (const auto fraction = metric.remainingFraction()) {
                 RECT fill = bar;
                 fill.right = fill.left + static_cast<LONG>((fill.right - fill.left) * *fraction);
-                HBRUSH color = CreateSolidBrush(flashing ? kResetRowFill : (authFailed ? kAuthRowText : shade(remainingColor(*fraction, activity))));
+                HBRUSH color = CreateSolidBrush(flashing ? (alarmFlash ? kAlarmRowFill : kResetRowFill)
+                    : (authFailed ? kAuthRowText : shade(remainingColor(*fraction, activity))));
                 FillRect(mem, &fill, color);
                 DeleteObject(color);
+            }
+            const auto marker = metric.allowanceHistory.marker(now);
+            if (marker.fraction) {
+                const LONG x = std::clamp(bar.left + static_cast<LONG>(std::lround((bar.right - bar.left) * *marker.fraction)),
+                                          bar.left + s, bar.right - s);
+                RECT outline{x - s, bar.top - s, x + s, bar.bottom + s};
+                FillRect(mem, &outline, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                RECT tick{x - s / 2, bar.top - s / 2, x - s / 2 + s, bar.bottom + s / 2};
+                HBRUSH markerBrush = CreateSolidBrush(shade(RGB(248, 250, 252)));
+                FillRect(mem, &tick, markerBrush);
+                DeleteObject(markerBrush);
+            }
+            if (marker.nextUpdate && (!nextMarkerUpdate || *marker.nextUpdate < *nextMarkerUpdate)) {
+                nextMarkerUpdate = marker.nextUpdate;
             }
             y += 13;
         }
@@ -4250,17 +4309,15 @@ void App::renderMonitorBitmap() {
         RECT empty = scaled({10, 12, logicalWidth_ - 10, logicalHeight_ - 8});
         DrawTextW(mem, L"Configure an account in Options", -1, &empty, DT_WORDBREAK | DT_NOPREFIX | DT_NOCLIP);
     }
-    bool fading = false;
-    for (const auto& provider : providers_) {
-        for (const auto& account : monitorRowsFor(provider)) {
-            if (!monitorIncludesProvider(account.snapshot)) continue;
-            for (const auto& metric : account.snapshot.metrics) {
-                if (metric.visibleOnMonitor() && usageActivityBrightness(metric.lastDrawdownAt, std::chrono::system_clock::now()) > 0.0) fading = true;
-            }
+    if (nextMarkerUpdate || fading) {
+        auto delay = fading ? std::chrono::milliseconds{kActivityTimerMs} : std::chrono::milliseconds{USER_TIMER_MAXIMUM};
+        if (nextMarkerUpdate) {
+            delay = std::min(delay, std::chrono::ceil<std::chrono::milliseconds>(*nextMarkerUpdate - std::chrono::system_clock::now()));
         }
+        SetTimer(floatingWindow_, kActivityTimer, static_cast<UINT>(std::max(delay.count(), std::int64_t{USER_TIMER_MINIMUM})), nullptr);
+    } else {
+        KillTimer(floatingWindow_, kActivityTimer);
     }
-    if (fading) SetTimer(floatingWindow_, kActivityTimer, kActivityTimerMs, nullptr);
-    else KillTimer(floatingWindow_, kActivityTimer);
 
     SelectObject(mem, oldFont);
     DeleteObject(drawFont);
@@ -4938,7 +4995,7 @@ void App::connectProvider() {
         const bool saved = accepted && saveAuth(provider.definition.id, cli);
         if (saved) {
             bindSelectedSlotToLogin(provider.definition.id, cli);
-            clearSelectedRateLimit(provider);
+            clearSelectedUsageState(provider);
         }
         SecureZeroMemory(cli.token.data(), cli.token.size());
         SecureZeroMemory(cli.refreshToken.data(), cli.refreshToken.size());
@@ -4977,7 +5034,7 @@ void App::connectProvider() {
             return;
         }
         bindSelectedSlotToLogin(provider.definition.id, auth);
-        clearSelectedRateLimit(provider);
+        clearSelectedUsageState(provider);
         writeDword((accountSetting(provider.definition.id) + L".UseOfficialCli").c_str(), 1);
         provider.snapshot.enabled = true;
         writeDword((L"Provider." + provider.definition.id + L".Enabled").c_str(), 1);
@@ -5016,7 +5073,7 @@ void App::connectProvider() {
             deleteSetting((accountSetting(provider.definition.id) + L".Identity").c_str());
             deleteSetting((accountSetting(provider.definition.id) + L".Organization").c_str());
             deleteSetting(slotNameSetting(provider.definition.id, activeAccount(provider.definition.id)).c_str());
-            clearSelectedRateLimit(provider);
+            clearSelectedUsageState(provider);
             if (selectedProvider_ < autoReauthTried_.size()) autoReauthTried_[selectedProvider_] = 0;
             provider.connected = true;
         }
@@ -5027,12 +5084,17 @@ void App::connectProvider() {
     }
 }
 
-// A new login is a new question for the provider, so the old login's rate limit does not block its first read.
-void App::clearSelectedRateLimit(Provider& provider) {
+// A new login starts without the previous login's rate limit or allowance history.
+void App::clearSelectedUsageState(Provider& provider) {
     const DWORD active = activeAccount(provider.definition.id);
     provider.snapshot.rateLimitedUntil.reset();
+    if (provider.snapshot.id == utf8(active ? accountKey(provider.definition.id, active) : provider.definition.id)) {
+        for (auto& metric : provider.snapshot.metrics) metric.allowanceHistory = {};
+    }
     for (auto& account : provider.monitorAccounts) {
-        if (account.slot == active) account.snapshot.rateLimitedUntil.reset();
+        if (account.slot != active) continue;
+        account.snapshot.rateLimitedUntil.reset();
+        for (auto& metric : account.snapshot.metrics) metric.allowanceHistory = {};
     }
 }
 
@@ -5051,19 +5113,25 @@ void App::updateAll() {
     }
     updateOptions();
     updateTrayIcon();
+    // provider.snapshot is the selected account. Other saved accounts stay display-only and do not alert.
+    bool lowAlarm = false;
     for (const auto& provider : providers_) {
         for (const auto& event : alerts_.observe(provider.snapshot)) {
             const std::wstring warningName = L"Alert." + wide(event.providerId) + L"." + std::to_wstring(static_cast<int>(event.metricKind)) + L".Warned";
             if (event.kind == AlertKind::Warning) {
                 writeDword(warningName.c_str(), 1);
                 playWarning();
-            } else {
+            } else if (event.kind == AlertKind::AllowanceReset) {
                 deleteSetting(warningName.c_str());
                 playReset();
-                startRowFlash(event.providerId);
+                startRowFlash(event.providerId, RowFlash::Reset);
+            } else if (event.kind == AlertKind::LowAlarm) {
+                lowAlarm = true;
+                startRowFlash(event.providerId, RowFlash::Alarm);
             }
         }
     }
+    if (lowAlarm) playAlarm();
 }
 
 HICON App::createGaugeIcon(std::optional<double> remaining) {
@@ -5109,21 +5177,6 @@ HICON App::createGaugeIcon(std::optional<double> remaining) {
     return icon;
 }
 
-void App::installTrayIcon() {
-    if (trayIcon_) DestroyIcon(trayIcon_);
-    trayIcon_ = createGaugeIcon(std::nullopt);
-    NOTIFYICONDATAW data{sizeof(data)};
-    data.hWnd = trayWindow_;
-    data.uID = 1;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    data.uCallbackMessage = kTrayMessage;
-    data.hIcon = trayIcon_;
-    wcscpy_s(data.szTip, L"HypeLimits — status unknown or disconnected");
-    Shell_NotifyIconW(NIM_ADD, &data);
-    data.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &data);
-}
-
 void App::updateTrayIcon() {
     std::vector<ProviderSnapshot> snapshots;
     for (const auto& provider : providers_) snapshots.push_back(provider.snapshot);
@@ -5132,7 +5185,8 @@ void App::updateTrayIcon() {
     NOTIFYICONDATAW data{sizeof(data)};
     data.hWnd = trayWindow_;
     data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    data.uCallbackMessage = kTrayMessage;
     data.hIcon = newIcon;
     std::wstring signIn;
     for (const auto& provider : providers_) {
@@ -5152,7 +5206,15 @@ void App::updateTrayIcon() {
         }
     }
     wcsncpy_s(data.szTip, tooltip.c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &data);
+    if (Shell_NotifyIconW(NIM_MODIFY, &data)) {
+        KillTimer(trayWindow_, kTrayRetryTimer);
+    } else if (Shell_NotifyIconW(NIM_ADD, &data)) {
+        data.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &data);
+        KillTimer(trayWindow_, kTrayRetryTimer);
+    } else {
+        SetTimer(trayWindow_, kTrayRetryTimer, kTrayRetryTimerMs, nullptr);
+    }
     if (trayIcon_) DestroyIcon(trayIcon_);
     trayIcon_ = newIcon;
 }
@@ -5638,6 +5700,19 @@ LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+short* App::beginSound(int sampleRate, int samples) {
+    const DWORD dataBytes = static_cast<DWORD>(samples) * sizeof(short);
+    // SND_ASYNC keeps reading this buffer, so stop any sound still playing from it before it is replaced.
+    PlaySoundW(nullptr, nullptr, 0);
+    soundBuffer_.assign(44 + dataBytes, 0);
+    auto put16 = [&](std::size_t offset, WORD value) { memcpy(soundBuffer_.data() + offset, &value, sizeof(value)); };
+    auto put32 = [&](std::size_t offset, DWORD value) { memcpy(soundBuffer_.data() + offset, &value, sizeof(value)); };
+    memcpy(soundBuffer_.data(), "RIFF", 4); put32(4, 36 + dataBytes); memcpy(soundBuffer_.data() + 8, "WAVEfmt ", 8);
+    put32(16, 16); put16(20, 1); put16(22, 1); put32(24, static_cast<DWORD>(sampleRate)); put32(28, static_cast<DWORD>(sampleRate * 2));
+    put16(32, 2); put16(34, 16); memcpy(soundBuffer_.data() + 36, "data", 4); put32(40, dataBytes);
+    return reinterpret_cast<short*>(soundBuffer_.data() + 44);
+}
+
 void App::playTone(bool reset) {
     if (!readDword(L"SoundsEnabled", 1)) return;
     const int volume = std::clamp<int>(readDword(L"SoundVolume", 60), 0, 100);
@@ -5645,22 +5720,43 @@ void App::playTone(bool reset) {
     constexpr int sampleRate = 22050;
     const int durationMs = reset ? 300 : 190;
     const int samples = sampleRate * durationMs / 1000;
-    const DWORD dataBytes = samples * sizeof(short);
-    // SND_ASYNC keeps reading this buffer, so stop any sound still playing from it before it is replaced.
-    PlaySoundW(nullptr, nullptr, 0);
-    soundBuffer_.assign(44 + dataBytes, 0);
-    auto put16 = [&](std::size_t offset, WORD value) { memcpy(soundBuffer_.data() + offset, &value, sizeof(value)); };
-    auto put32 = [&](std::size_t offset, DWORD value) { memcpy(soundBuffer_.data() + offset, &value, sizeof(value)); };
-    memcpy(soundBuffer_.data(), "RIFF", 4); put32(4, 36 + dataBytes); memcpy(soundBuffer_.data() + 8, "WAVEfmt ", 8);
-    put32(16, 16); put16(20, 1); put16(22, 1); put32(24, sampleRate); put32(28, sampleRate * 2);
-    put16(32, 2); put16(34, 16); memcpy(soundBuffer_.data() + 36, "data", 4); put32(40, dataBytes);
-    auto* output = reinterpret_cast<short*>(soundBuffer_.data() + 44);
+    auto* output = beginSound(sampleRate, samples);
     for (int index = 0; index < samples; ++index) {
         const double seconds = static_cast<double>(index) / sampleRate;
         double frequency = reset && index > sampleRate * 0.15 ? 880.0 : (reset ? 660.0 : 430.0);
         const bool silence = reset && index > sampleRate * 0.11 && index < sampleRate * 0.15;
         const double envelope = std::min(1.0, index / 220.0) * std::min(1.0, (samples - index) / 440.0);
         output[index] = silence ? 0 : static_cast<short>(std::sin(6.283185307 * frequency * seconds) * 9000 * volume / 100.0 * envelope);
+    }
+    PlaySoundW(reinterpret_cast<LPCWSTR>(soundBuffer_.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+void App::playAlarm() {
+    if (!readDword(L"SoundsEnabled", 1)) return;
+    const int volume = std::clamp<int>(readDword(L"SoundVolume", 60), 0, 100);
+    if (volume == 0) return;
+    constexpr int sampleRate = 22050;
+    constexpr int durationMs = 2000;
+    const int samples = sampleRate * durationMs / 1000;
+    auto* output = beginSound(sampleRate, samples);
+    const int group = sampleRate * 666 / 1000;
+    const int beep = sampleRate * 140 / 1000;
+    const int gap = sampleRate * 70 / 1000;
+    for (int index = 0; index < samples; ++index) {
+        const int pos = index % group;
+        int into = -1;
+        double frequency = 0.0;
+        if (pos < beep) {
+            frequency = 740.0;
+            into = pos;
+        } else if (pos >= beep + gap && pos < beep + gap + beep) {
+            frequency = 988.0;
+            into = pos - beep - gap;
+        }
+        if (into < 0) continue;
+        const double seconds = static_cast<double>(index) / sampleRate;
+        const double envelope = std::min(1.0, into / 60.0) * std::min(1.0, (beep - into) / 90.0);
+        output[index] = static_cast<short>(std::sin(6.283185307 * frequency * seconds) * 8000 * volume / 100.0 * envelope);
     }
     PlaySoundW(reinterpret_cast<LPCWSTR>(soundBuffer_.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
@@ -5673,11 +5769,13 @@ void App::playReset() {
     playTone(true);
 }
 
-void App::startRowFlash(const std::string& providerId) {
+void App::startRowFlash(const std::string& providerId, RowFlash kind) {
     if (rowFlashUntil_.size() < providers_.size()) rowFlashUntil_.resize(providers_.size());
+    if (rowFlashAlarm_.size() < providers_.size()) rowFlashAlarm_.resize(providers_.size());
     for (std::size_t index = 0; index < providers_.size(); ++index) {
         if (providers_[index].snapshot.id != providerId) continue;
         rowFlashUntil_[index] = GetTickCount64() + kResetFlashMs;
+        rowFlashAlarm_[index] = kind == RowFlash::Alarm;
         destroyMonitorBitmap();
         InvalidateRect(floatingWindow_, nullptr, FALSE);
         tickRowFlashes();
@@ -5690,10 +5788,12 @@ void App::tickRowFlashes() {
     bool any = false;
     bool expired = false;
     ULONGLONG next = 0;
-    for (auto& until : rowFlashUntil_) {
+    for (std::size_t index = 0; index < rowFlashUntil_.size(); ++index) {
+        auto& until = rowFlashUntil_[index];
         if (until == 0) continue;
         if (until <= now) {
             until = 0;
+            if (index < rowFlashAlarm_.size()) rowFlashAlarm_[index] = 0;
             expired = true;
             continue;
         }
@@ -5728,6 +5828,7 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
         if (wParam == kActivityTimer) {
+            KillTimer(hwnd, kActivityTimer);
             destroyMonitorBitmap();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -5908,7 +6009,7 @@ LRESULT App::onOptions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 deleteSetting((prefix + L".Identity").c_str());
                 deleteSetting((prefix + L".Organization").c_str());
                 deleteSetting((prefix + L".DisplayName").c_str());
-                clearSelectedRateLimit(providers_[selectedProvider_]);
+                clearSelectedUsageState(providers_[selectedProvider_]);
                 providers_[selectedProvider_].snapshot.rateLimitStreak = 0;
                 for (const auto& metric : providers_[selectedProvider_].snapshot.metrics) {
                     for (const auto* field : {L"UsedMicros", L"CapacityMicros", L"RemainingMicros", L"ObservedUnix", L"ResetUnix", L"Currency", L"DrawdownUnix", L"Unit", L"Payg"})
@@ -6061,8 +6162,7 @@ LRESULT App::onOptions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == taskbarCreatedMessage_) {
-        installTrayIcon();
+    if (taskbarCreatedMessage_ && message == taskbarCreatedMessage_) {
         updateTrayIcon();
         return 0;
     }
@@ -6237,6 +6337,8 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         } else if (wParam == kFlashTimer) {
             KillTimer(hwnd, kFlashTimer);
             tickRowFlashes();
+        } else if (wParam == kTrayRetryTimer) {
+            updateTrayIcon();
         }
         return 0;
     case WM_DESTROY: {

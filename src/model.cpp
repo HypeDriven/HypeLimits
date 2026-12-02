@@ -7,6 +7,47 @@
 
 namespace hypelimits {
 
+void AllowanceHistory::record(TimePoint observedAt, double fraction, std::optional<TimePoint> resetAt) {
+    if (!readings_.empty() && observedAt < readings_.back().observedAt) readings_.clear();
+    if (!readings_.empty() && observedAt == readings_.back().observedAt) {
+        readings_.back() = {observedAt, fraction, resetAt};
+        return;
+    }
+    // Keep the latest reading at or before the cutoff so it can bridge the poll interval.
+    const auto cutoff = std::ranges::upper_bound(readings_, observedAt - kAllowanceLookback, {}, &Reading::observedAt);
+    if (cutoff != readings_.begin()) readings_.erase(readings_.begin(), cutoff - 1);
+    readings_.push_back({observedAt, fraction, resetAt});
+}
+
+AllowanceMarker AllowanceHistory::marker(TimePoint now) const {
+    const auto cutoff = now - kAllowanceLookback;
+    const auto next = std::ranges::upper_bound(readings_, cutoff, {}, &Reading::observedAt);
+    AllowanceMarker marker;
+    if (next != readings_.end()) marker.nextUpdate = next->observedAt + kAllowanceLookback;
+    if (next == readings_.begin()) return marker;
+
+    const auto& reading = *(next - 1);
+    if (!reading.resetAt || cutoff < *reading.resetAt) {
+        marker.fraction = reading.fraction;
+        if (reading.resetAt) {
+            const auto expires = *reading.resetAt + kAllowanceLookback;
+            if (!marker.nextUpdate || expires < *marker.nextUpdate) marker.nextUpdate = expires;
+        }
+    }
+    return marker;
+}
+
+void Metric::recordAllowanceReading(TimePoint checkedAt) {
+    if (kind == MetricKind::ApiCredit || !currency.empty() || state == MetricState::Unsupported) {
+        allowanceHistory = {};
+        return;
+    }
+    if (state != MetricState::Current || observedAt != checkedAt) return;
+    if (const auto fraction = remainingFraction(); fraction && std::isfinite(*fraction)) {
+        allowanceHistory.record(checkedAt, *fraction, resetAt);
+    }
+}
+
 std::optional<TimePoint> exhaustedUntil(const ProviderSnapshot& provider, TimePoint now) {
     std::optional<TimePoint> until;
     // Prepaid credit running out doesn't end a plan's allowance, so it only counts on an account with no plan window.

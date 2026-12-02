@@ -128,7 +128,7 @@ enum class SessionLogScan { Unavailable, Unchanged, Updated };
 // One already-parsed log. Path is a filesystem path, never log text or a credential.
 // accountId is empty until a Claude file is scanned for its organization. After that
 // scan it is the organization id, "local" when the file names none, or "mixed" when
-// it names more than one. Grok and Kimi files use "local".
+// it names more than one. Grok, Kimi, and Antigravity files use "local".
 struct SessionLogCacheEntry {
     std::string providerId;
     std::string path;
@@ -187,15 +187,16 @@ struct OrganizationSlotMatch {
     std::string slotId;
 };
 
-// Absolute tokens in one JSONL log. Repeated Claude requests and repeated Grok
-// turns count once. Lines without a recognized token record add nothing.
+// Absolute tokens in one JSONL log. Repeated Claude requests, repeated Grok
+// turns, and repeated Antigravity steps count once. Lines without a recognized
+// token record add nothing.
 [[nodiscard]] std::vector<DailyTokens> parseSessionLogTokens(std::string_view jsonl);
 
 // Rereads changed logs under a home directory. A missing or unreadable home
 // leaves the cache alone. A log that is no longer on disk keeps its saved totals.
 SessionLogScan refreshSessionLogCache(SessionLogCache& cache, const std::filesystem::path& home);
 
-// Claude, Grok, and Kimi totals from the cache. A provider with no logs is an empty list.
+// Claude, Grok, Kimi, and Antigravity totals from the cache. A provider with no logs is an empty list.
 // Claude rows are split by organization. A file that names no organization inherits its
 // session's organization when that session names exactly one; otherwise it stays "local".
 [[nodiscard]] std::vector<LocalSessionImport> sessionLogImports(const SessionLogCache& cache);

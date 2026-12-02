@@ -8,7 +8,7 @@
 
 namespace hypelimits {
 
-enum class AlertKind { Warning, AllowanceReset };
+enum class AlertKind { Warning, AllowanceReset, LowAlarm };
 
 struct AlertEvent {
     AlertKind kind;
@@ -26,7 +26,10 @@ private:
         std::optional<double> remaining;
         std::optional<TimePoint> resetAt;
         std::optional<TimePoint> warnedPeriod;
+        std::optional<TimePoint> lastDrawdownAt;
         int increaseObservations{0};
+        bool alarmedLow{false};
+        bool initialized{false};
     };
     std::map<std::string, History> history_;
 };

@@ -1,5 +1,7 @@
 #include "alert_engine.hpp"
 
+#include <chrono>
+
 namespace hypelimits {
 
 void AlertEngine::restoreWarning(const std::string& providerId, MetricKind kind, TimePoint period) {
@@ -35,6 +37,7 @@ std::vector<AlertEvent> AlertEngine::observe(const ProviderSnapshot& snapshot) {
             events.push_back({AlertKind::AllowanceReset, snapshot.id, metric.kind});
             prior.warnedPeriod.reset();
             prior.increaseObservations = 0;
+            prior.alarmedLow = false;
         }
 
         if (*remaining <= 0.10) {
@@ -47,8 +50,31 @@ std::vector<AlertEvent> AlertEngine::observe(const ProviderSnapshot& snapshot) {
             }
         }
 
+        // Selected-account snapshots are the only ones observed. Alarm once when that account is being spent and a
+        // token window is under 2%, then stay quiet until the window is back to at least 2%.
+        constexpr double kAlarmRemaining = 0.02;
+        const auto now = std::chrono::system_clock::now();
+        const bool freshDrawdown = metric.lastDrawdownAt
+            && *metric.lastDrawdownAt <= now + std::chrono::seconds(2)
+            && now <= *metric.lastDrawdownAt + std::chrono::seconds(3);
+        const bool drawdownMoved = freshDrawdown && (!prior.initialized
+            || !prior.lastDrawdownAt
+            || *metric.lastDrawdownAt > *prior.lastDrawdownAt);
+        const bool drawing = metric.drawingDown || drawdownMoved;
+        const bool tokenWindow = metric.kind != MetricKind::ApiCredit && !metric.payAsYouGo
+            && (metric.state == MetricState::Current || metric.state == MetricState::Stale)
+            && (!metric.resetAt || *metric.resetAt > now);
+        if (tokenWindow && *remaining < kAlarmRemaining && drawing && !prior.alarmedLow) {
+            events.push_back({AlertKind::LowAlarm, snapshot.id, metric.kind});
+            prior.alarmedLow = true;
+        } else if (*remaining >= kAlarmRemaining) {
+            prior.alarmedLow = false;
+        }
+
         prior.remaining = remaining;
         prior.resetAt = metric.resetAt;
+        prior.lastDrawdownAt = metric.lastDrawdownAt;
+        prior.initialized = true;
     }
     return events;
 }

@@ -13,6 +13,27 @@ using TimePoint = std::chrono::system_clock::time_point;
 enum class MetricKind { Session, Weekly, ApiCredit };
 enum class MetricState { Current, Refreshing, Stale, Unavailable, Unsupported, Error, AuthenticationRequired };
 
+inline constexpr auto kAllowanceLookback = std::chrono::minutes{60};
+
+struct AllowanceMarker {
+    std::optional<double> fraction;
+    std::optional<TimePoint> nextUpdate;
+};
+
+class AllowanceHistory {
+public:
+    void record(TimePoint observedAt, double fraction, std::optional<TimePoint> resetAt);
+    [[nodiscard]] AllowanceMarker marker(TimePoint now) const;
+
+private:
+    struct Reading {
+        TimePoint observedAt;
+        double fraction;
+        std::optional<TimePoint> resetAt;
+    };
+    std::vector<Reading> readings_;
+};
+
 struct Metric {
     MetricKind kind{MetricKind::Session};
     MetricState state{MetricState::Unavailable};
@@ -34,7 +55,9 @@ struct Metric {
     bool announceAuthentication{false};
     // Included allowance that keeps working, billed, after it reaches zero. Not exhaustion.
     bool payAsYouGo{false};
+    AllowanceHistory allowanceHistory;
 
+    void recordAllowanceReading(TimePoint checkedAt);
     [[nodiscard]] std::optional<double> remainingFraction() const;
     [[nodiscard]] std::optional<double> alertRemainingFraction() const;
     [[nodiscard]] bool contributesToAggregate() const;

@@ -433,7 +433,7 @@ void noteOnce(std::vector<DailyTokens>& days, std::unordered_map<std::string, Se
 }
 
 bool knownSessionProvider(std::string_view providerId) {
-    return providerId == "anthropic" || providerId == "xai" || providerId == "moonshot";
+    return providerId == "anthropic" || providerId == "xai" || providerId == "moonshot" || providerId == "antigravity";
 }
 
 bool isUuid(std::string_view text) {
@@ -474,10 +474,27 @@ std::string claudeSessionId(std::string_view path) {
     return {};
 }
 
-void consumeSessionLogLine(std::vector<DailyTokens>& days, std::unordered_map<std::string, SeenUse>& seen, std::string_view line) {
+// Conversation id is the brain directory name. Step indexes restart in every conversation, and the
+// cross-file ledger would otherwise treat those steps as one request.
+std::string antigravityConversationId(std::string_view path) {
+    constexpr std::string_view marker = "/.gemini/antigravity-cli/brain/";
+    const auto at = path.find(marker);
+    if (at == std::string_view::npos) return {};
+    auto rest = path.substr(at + marker.size());
+    const auto slash = rest.find('/');
+    const auto component = slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    if (!isUuid(component)) return {};
+    return std::string(component);
+}
+
+void consumeSessionLogLine(std::vector<DailyTokens>& days, std::unordered_map<std::string, SeenUse>& seen, std::string_view line,
+                           std::string_view conversationId) {
     if (jsonFieldEquals(line, "sessionUpdate", "turn_completed")) {
-        const auto usage = jsonObjectContaining(line, "usage", "\"totalTokens\"");
-        const auto body = usage ? *usage : jsonObjectContaining(line, "usage", "\"inputTokens\"").value_or(std::string_view{});
+        auto usage = jsonObjectContaining(line, "usage", "\"totalTokens\"");
+        if (!usage) usage = jsonObjectContaining(line, "usage", "\"inputTokens\"");
+        // A turn that ended in an API error may report what it spent only under error.data.promptUsage.
+        if (!usage) usage = jsonObjectContaining(line, "promptUsage", "\"totalTokens\"");
+        const auto body = usage.value_or(std::string_view{});
         if (body.empty()) return;
         const auto when = timeFromTimestamp(line);
         if (!when) return;
@@ -501,6 +518,30 @@ void consumeSessionLogLine(std::vector<DailyTokens>& days, std::unordered_map<st
         if (!when) return;
         const double tokens = positiveSum(body, {"inputOther", "output", "inputCacheRead", "inputCacheCreation"});
         if (tokens > 0.0) addDaily(days, localCivilDay(*when), tokens);
+        return;
+    }
+
+    // Antigravity writes one absolute count per planner step. A checkpoint is a step whose text was
+    // truncated in this file; it is not a second copy of a planner step. Cache read is not inside input.
+    if (jsonFieldEquals(line, "type", "PLANNER_RESPONSE") || jsonFieldEquals(line, "type", "CHECKPOINT")) {
+        const auto status = jsonStringIn(line, "status");
+        if (!status.empty() && status != "DONE") return;
+        const auto when = timeFromIso(jsonStringIn(line, "created_at"));
+        if (!when) return;
+        const double tokens = positiveSum(line, {"input_tokens", "cache_read_tokens", "output_tokens"});
+        const auto step = jsonNumberIn(line, "step_index");
+        std::string key = "a:";
+        if (step && std::isfinite(*step)) {
+            key += conversationId;
+            key.push_back(':');
+            key += std::to_string(static_cast<long long>(*step));
+        } else {
+            key.push_back('#');
+            key += std::to_string(seen.size());
+            key.push_back(':');
+            key += std::to_string(static_cast<long long>(tokens));
+        }
+        noteOnce(days, seen, key, localCivilDay(*when), tokens);
         return;
     }
 
@@ -545,7 +586,7 @@ struct SessionStream {
     bool ok{false};
 };
 
-SessionStream parseSessionLogStream(std::istream& input, bool collectOrganization) {
+SessionStream parseSessionLogStream(std::istream& input, bool collectOrganization, std::string_view conversationId) {
     SessionStream parsed;
     std::unordered_map<std::string, SeenUse> seen;
     std::set<std::string> organizations;
@@ -559,10 +600,11 @@ SessionStream parseSessionLogStream(std::istream& input, bool collectOrganizatio
             if (isUuid(organization)) organizations.insert(organization);
         }
         if (line.find("\"input_tokens\"") == std::string::npos && line.find("turn_completed") == std::string::npos
-            && line.find("usage.record") == std::string::npos) {
+            && line.find("usage.record") == std::string::npos && line.find("PLANNER_RESPONSE") == std::string::npos
+            && line.find("\"CHECKPOINT\"") == std::string::npos) {
             continue;
         }
-        consumeSessionLogLine(parsed.days, seen, line);
+        consumeSessionLogLine(parsed.days, seen, line, conversationId);
     }
     if (!input.eof() && input.fail()) return parsed;
     parsed.ok = true;
@@ -680,11 +722,18 @@ const char* providerForSessionFile(const std::filesystem::path& home, const std:
     const std::string claude = root + "/.claude/projects/";
     const std::string grok = root + "/.grok/sessions/";
     const std::string kimi = root + "/.kimi-code/sessions/";
+    const std::string brain = root + "/.gemini/antigravity-cli/brain/";
     const auto name = file.filename().generic_u8string();
     const std::string filename(name.begin(), name.end());
     if (key.starts_with(claude) && filename.ends_with(".jsonl")) return "anthropic";
     if (key.starts_with(grok) && filename == "updates.jsonl") return "xai";
     if (key.starts_with(kimi) && filename == "wire.jsonl") return "moonshot";
+    // transcript_full.jsonl repeats these steps. Chunk files are not this log.
+    constexpr std::string_view transcript = "/.system_generated/logs/transcript.jsonl";
+    if (key.starts_with(brain) && key.ends_with(transcript) && key.find("/chunks/") == std::string::npos
+        && isUuid(antigravityConversationId(key))) {
+        return "antigravity";
+    }
     return nullptr;
 }
 
@@ -848,7 +897,7 @@ std::optional<std::vector<DailyTokens>> parseCodexDailyTokens(std::string_view j
 
 std::vector<DailyTokens> parseSessionLogTokens(std::string_view jsonl) {
     std::istringstream input{std::string(jsonl)};
-    return parseSessionLogStream(input, false).days;
+    return parseSessionLogStream(input, false, {}).days;
 }
 
 namespace {
@@ -893,6 +942,7 @@ SessionLogScan refreshSessionLogCache(SessionLogCache& cache, const std::filesys
         {"anthropic", home / ".claude" / "projects"},
         {"xai", home / ".grok" / "sessions"},
         {"moonshot", home / ".kimi-code" / "sessions"},
+        {"antigravity", home / ".gemini" / "antigravity-cli" / "brain"},
     };
 
     std::unordered_map<std::string, SessionLogCacheEntry> kept;
@@ -933,7 +983,8 @@ SessionLogScan refreshSessionLogCache(SessionLogCache& cache, const std::filesys
             std::ifstream input(file, std::ios::binary);
             if (!input) return;
             const bool claude = std::string_view{root.provider} == "anthropic";
-            auto parsed = parseSessionLogStream(input, claude);
+            const auto conversation = std::string_view{root.provider} == "antigravity" ? antigravityConversationId(key) : std::string{};
+            auto parsed = parseSessionLogStream(input, claude, conversation);
             if (!parsed.ok) return;
             if (found != kept.end() && !found->second.requestsRecorded && found->second.modified == stamp
                 && found->second.size == size) {
@@ -1027,7 +1078,7 @@ std::vector<LocalSessionImport> sessionLogImports(const SessionLogCache& cache) 
         }
     }
 
-    for (const char* provider : {"xai", "moonshot"}) {
+    for (const char* provider : {"xai", "moonshot", "antigravity"}) {
         LocalSessionImport import{std::string(provider), std::string(kLocalSessionAccount), {}};
         for (const auto& entry : cache.entries) {
             if (entry.providerId != provider) continue;

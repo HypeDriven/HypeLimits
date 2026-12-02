@@ -461,6 +461,7 @@ void testActivityHistory() {
             R"({{"timestamp":{0},"method":"session/update","params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"inputTokens":8,"outputTokens":2,"totalTokens":10,"cachedReadTokens":80,"modelUsage":{{"grok":{{"totalTokens":999}}}}}}}}}}}}}}
 {{"timestamp":{0},"method":"session/update","params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"totalTokens":40,"inputTokens":1,"outputTokens":1,"modelUsage":{{"grok":{{"totalTokens":999}}}}}}}}}}}}}}
 {{"timestamp":{0},"method":"session/update","params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p2","usage":{{"totalTokens":0,"inputTokens":5,"outputTokens":1}}}}}}}}
+{{"timestamp":{0},"method":"_x.ai/session/update","params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p3","stop_reason":"error","error":{{"code":-32603,"data":{{"http_status":402,"promptUsage":{{"inputTokens":5,"outputTokens":2,"totalTokens":7}}}}}}}}}}}}
 {{"timestamp":{0},"method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call"}},"_meta":{{"totalTokens":1000}}}}}}
 {{"message":"see \"sessionUpdate\":\"turn_completed\" totalTokens 99999"}}
 )",
@@ -471,6 +472,18 @@ void testActivityHistory() {
 {{"type":"token_counting.measured","tokens":5000,"time":{0}}}
 )",
             unixMillis);
+        const auto antigravityLog = std::format(
+            R"({{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{0}","model":"gemini-test","input_tokens":100,"cache_read_tokens":20,"output_tokens":5}}
+{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{0}","input_tokens":100,"cache_read_tokens":20,"output_tokens":9}}
+{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"{0}","input_tokens":999,"output_tokens":1}}
+{{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"{0}","input_tokens":10,"cache_read_tokens":30,"output_tokens":4,"truncated_fields":["content"]}}
+{{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{0}","content":"no usage"}}
+)",
+            stamp);
+        const auto antigravityOther = std::format(
+            R"({{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{0}","input_tokens":3,"output_tokens":4}}
+)",
+            stamp);
         const std::string logs = claudeLog + grokLog + kimiLog + "{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"total_tokens\":5000}}}\n";
         const auto parsed = parseSessionLogTokens(logs);
         const auto expectedDay = localCivilDay(when);
@@ -480,8 +493,17 @@ void testActivityHistory() {
             total += day.tokens;
             if (day.day != expectedDay) dayOk = false;
         }
-        check(dayOk && std::abs(total - (37.0 + 46.0 + 21.0)) < 0.001,
+        check(dayOk && std::abs(total - (37.0 + 53.0 + 21.0)) < 0.001,
               "local logs count Claude once per request, Grok once per turn, and Kimi turn records");
+        const auto antigravityDays = parseSessionLogTokens(antigravityLog);
+        double antigravityTotal = 0.0;
+        bool antigravityDay = !antigravityDays.empty();
+        for (const auto& day : antigravityDays) {
+            antigravityTotal += day.tokens;
+            if (day.day != expectedDay) antigravityDay = false;
+        }
+        check(antigravityDay && std::abs(antigravityTotal - 173.0) < 0.001,
+              "Antigravity counts each done planner step and checkpoint once, including cache read");
 
         namespace fs = std::filesystem;
         const auto root = fs::temp_directory_path() / "hl-session-logs";
@@ -494,6 +516,16 @@ void testActivityHistory() {
         fs::create_directories(home / ".kimi-code" / "sessions" / "demo" / "agents" / "main");
         fs::create_directories(home / ".codex" / "sessions");
         fs::create_directories(other / ".claude" / "projects" / "demo");
+        constexpr std::string_view kAntigravityA = "55555555-5555-4555-8555-555555555555";
+        constexpr std::string_view kAntigravityB = "66666666-6666-4666-8666-666666666666";
+        const auto brainA = home / ".gemini" / "antigravity-cli" / "brain" / std::string(kAntigravityA) / ".system_generated" / "logs";
+        const auto brainB = home / ".gemini" / "antigravity-cli" / "brain" / std::string(kAntigravityB) / ".system_generated" / "logs";
+        const auto chunks = home / ".gemini" / "antigravity-cli" / "brain" / std::string(kAntigravityA) / "chunks" / "0";
+        const auto otherBrain = other / ".gemini" / "antigravity-cli" / "brain" / std::string(kAntigravityA) / ".system_generated" / "logs";
+        fs::create_directories(brainA);
+        fs::create_directories(brainB);
+        fs::create_directories(chunks);
+        fs::create_directories(otherBrain);
         {
             std::ofstream claude(home / ".claude" / "projects" / "demo" / "session.jsonl");
             claude << claudeLog;
@@ -507,6 +539,16 @@ void testActivityHistory() {
             extra << std::format(
                 R"({{"message":{{"usage":{{"input_tokens":8,"output_tokens":2}}}},"requestId":"req_other","type":"assistant","timestamp":"{}"}})",
                 stamp);
+            std::ofstream planner(brainA / "transcript.jsonl");
+            planner << antigravityLog;
+            std::ofstream fullCopy(brainA / "transcript_full.jsonl");
+            fullCopy << antigravityLog;
+            std::ofstream chunkCopy(chunks / "transcript.jsonl");
+            chunkCopy << antigravityLog;
+            std::ofstream otherConversation(brainB / "transcript.jsonl");
+            otherConversation << antigravityOther;
+            std::ofstream otherHome(otherBrain / "transcript.jsonl");
+            otherHome << antigravityLog;
         }
         auto tokensFor = [](const std::vector<LocalSessionImport>& imports, std::string_view provider) {
             double sum = 0.0;
@@ -520,16 +562,19 @@ void testActivityHistory() {
         check(refreshSessionLogCache(cache, home) == SessionLogScan::Updated, "the first read of a home records its session logs");
         check(refreshSessionLogCache(cache, other) == SessionLogScan::Updated, "a second home is recorded beside the first");
         auto imports = sessionLogImports(cache);
-        check(imports.size() == 3, "local imports cover Claude, Grok, and Kimi");
+        check(imports.size() == 4, "local imports cover Claude, Grok, Kimi, and Antigravity");
         check(std::ranges::all_of(imports, [](const LocalSessionImport& import) { return import.accountId == kLocalSessionAccount; }),
               "logs that name no organization stay on the local account");
         check(std::abs(tokensFor(imports, "anthropic") - (37.0 + 10.0)) < 0.001, "Claude files from both homes are summed");
-        check(std::abs(tokensFor(imports, "xai") - 46.0) < 0.001, "Grok completed turns are summed without the per-model breakdown");
+        check(std::abs(tokensFor(imports, "xai") - 53.0) < 0.001, "Grok completed turns, including errored ones, are summed without the per-model breakdown");
         check(std::abs(tokensFor(imports, "moonshot") - 21.0) < 0.001, "Kimi turn usage is summed and session snapshots are not");
+        check(std::abs(tokensFor(imports, "antigravity") - 180.0) < 0.001,
+              "Antigravity counts each conversation step once and skips the full transcript and chunks");
         check(std::ranges::none_of(cache.entries, [](const SessionLogCacheEntry& entry) { return entry.providerId == "openai"; }),
               "Codex rollout logs are not a second copy of the daily API");
         const auto saved = serializeSessionLogCache(cache);
-        check(saved.find("sk-ant-secret") == std::string::npos && saved.find("hello") == std::string::npos,
+        check(saved.find("sk-ant-secret") == std::string::npos && saved.find("hello") == std::string::npos
+                  && saved.find("gemini-test") == std::string::npos,
               "the scan cache stores totals, not log text or secrets");
         const auto restored = parseSessionLogCache(saved);
         check(restored.entries.size() == cache.entries.size(), "a scan-cache round trip keeps every file");
@@ -550,7 +595,7 @@ void testActivityHistory() {
         check(loadSessionLogCache(cacheFile).entries.size() == cache.entries.size(), "the scan cache can be read back");
         check(refreshSessionLogCache(cache, home) == SessionLogScan::Unchanged, "an unchanged home is not read again");
         check(refreshSessionLogCache(cache, root / "missing") == SessionLogScan::Unavailable, "a missing home leaves the cache alone");
-        check(std::abs(tokensFor(sessionLogImports(cache), "xai") - 46.0) < 0.001, "a missing home does not drop tokens already read");
+        check(std::abs(tokensFor(sessionLogImports(cache), "xai") - 53.0) < 0.001, "a missing home does not drop tokens already read");
 
         {
             std::ofstream claude(home / ".claude" / "projects" / "demo" / "session.jsonl", std::ios::app);
@@ -574,7 +619,7 @@ void testActivityHistory() {
         }
         recordOne(history, observation("anthropic", "0", AllowanceWindow::Weekly, CounterUnit::Percent, 10, MetricState::Current, when));
         recordOne(history, observation("anthropic", "0", AllowanceWindow::Weekly, CounterUnit::Percent, 40, MetricState::Current, when));
-        const double expected = 37.0 + 10.0 + 4.0 + 46.0 + 21.0;
+        const double expected = 37.0 + 10.0 + 4.0 + 53.0 + 21.0 + 180.0;
         check(std::abs(activityStats(history, now).lifetimeTokens - expected) < 0.001,
               "local session totals count, and percent allowance counters still do not");
         const auto historyText = serializeTokenHistory(history);
@@ -590,6 +635,8 @@ void testActivityHistory() {
               "session logs stay on the local account");
         check(activityStats(history, now, "anthropic", "0").lifetimeTokens == 0.0,
               "a saved account does not receive another account's session logs");
+        check(std::abs(activityStats(history, now, "antigravity", "local").lifetimeTokens - 180.0) < 0.001,
+              "Antigravity transcript tokens stay on the local account");
         fs::remove_all(root, removeError);
     }
 
@@ -953,6 +1000,39 @@ int main() {
     metric.state = MetricState::Stale;
     check(metric.remainingFraction().has_value(), "stale metrics retain their last known value");
 
+    {
+        using namespace std::chrono_literals;
+        const TimePoint start{24h};
+        auto allowance = percentage(MetricKind::Session, 25, 100, start + 10min);
+        allowance.observedAt = start;
+        allowance.recordAllowanceReading(start);
+        allowance.state = MetricState::Stale;
+        allowance.recordAllowanceReading(start + 5min);
+        allowance.state = MetricState::Current;
+        allowance.used = 50;
+        allowance.recordAllowanceReading(start + 7min);
+        allowance.observedAt = start + 15min;
+        allowance.resetAt = start + 2h;
+        allowance.recordAllowanceReading(*allowance.observedAt);
+
+        const auto warming = allowance.allowanceHistory.marker(start + 59min);
+        check(!warming.fraction && warming.nextUpdate == start + 60min, "a marker needs a full hour of history");
+        const auto historical = allowance.allowanceHistory.marker(start + 67min);
+        check(historical.fraction == 0.75 && historical.nextUpdate == start + 70min,
+              "the marker uses the last successful reading at or before the cutoff");
+        check(!allowance.allowanceHistory.marker(start + 70min).fraction, "a past reset ends the older reading");
+        check(allowance.allowanceHistory.marker(start + 75min).fraction == 0.5, "the marker resumes at the next successful reading");
+
+        allowance.observedAt = start + 80min;
+        allowance.used = 75;
+        allowance.recordAllowanceReading(*allowance.observedAt);
+        check(allowance.allowanceHistory.marker(start + 80min).fraction == 0.5,
+              "pruning keeps the reading just before the cutoff");
+        allowance.kind = MetricKind::ApiCredit;
+        allowance.recordAllowanceReading(*allowance.observedAt);
+        check(!allowance.allowanceHistory.marker(start + 2h).fraction, "currency balances have no allowance marker");
+    }
+
     Metric credit;
     credit.kind = MetricKind::ApiCredit;
     credit.state = MetricState::Current;
@@ -1288,6 +1368,62 @@ int main() {
     check(inferred.observe(sample).empty(), "one large increase does not infer a reset");
     check(inferred.observe(sample).size() == 1, "two consecutive increases infer one reset");
 
+    auto hasKind = [](const std::vector<AlertEvent>& events, AlertKind kind) {
+        return std::ranges::any_of(events, [&](const AlertEvent& event) { return event.kind == kind; });
+    };
+    const auto open = std::chrono::system_clock::now() + std::chrono::hours(2);
+    {
+        AlertEngine alarms;
+        ProviderSnapshot idle{"a", "A", true, {percentage(MetricKind::Session, 99, 100, open)}};
+        const auto sitting = alarms.observe(idle);
+        check(hasKind(sitting, AlertKind::Warning) && !hasKind(sitting, AlertKind::LowAlarm),
+              "an idle account under 2% warns and does not alarm");
+        idle.metrics[0].drawingDown = true;
+        const auto spending = alarms.observe(idle);
+        check(spending.size() == 1 && spending[0].kind == AlertKind::LowAlarm,
+              "drawing the selected account down under 2% alarms once");
+        idle.metrics[0].drawingDown = true;
+        check(alarms.observe(idle).empty(), "the alarm does not repeat while the account stays under 2%");
+        idle.metrics[0] = percentage(MetricKind::Session, 50, 100, open);
+        idle.metrics[0].drawingDown = true;
+        check(alarms.observe(idle).empty(), "recovering to 2% or more rearms without a sound");
+        idle.metrics[0] = percentage(MetricKind::Session, 99, 100, open);
+        idle.metrics[0].drawingDown = true;
+        const auto again = alarms.observe(idle);
+        check(again.size() == 1 && again[0].kind == AlertKind::LowAlarm,
+              "falling under 2% while drawing down alarms again");
+    }
+    {
+        AlertEngine alarms;
+        ProviderSnapshot local{"a", "A", true, {percentage(MetricKind::Session, 99, 100, open)}};
+        local.metrics[0].lastDrawdownAt = std::chrono::system_clock::now() - std::chrono::hours(1);
+        check(!hasKind(alarms.observe(local), AlertKind::LowAlarm), "an old drawdown does not alarm");
+        local.metrics[0].lastDrawdownAt = std::chrono::system_clock::now();
+        check(hasKind(alarms.observe(local), AlertKind::LowAlarm), "new local tokens under 2% alarm");
+    }
+    {
+        AlertEngine alarms;
+        Metric closed = percentage(MetricKind::Session, 99, 100, std::chrono::system_clock::now() - std::chrono::hours(1));
+        closed.drawingDown = true;
+        ProviderSnapshot expired{"a", "A", true, {closed}};
+        check(!hasKind(alarms.observe(expired), AlertKind::LowAlarm), "a limit past its reset does not alarm");
+        Metric payg = percentage(MetricKind::Weekly, 100, 100, open);
+        payg.remaining = 0.0;
+        payg.payAsYouGo = true;
+        payg.drawingDown = true;
+        ProviderSnapshot billed{"a", "A", true, {payg}};
+        check(!hasKind(alarms.observe(billed), AlertKind::LowAlarm), "pay-as-you-go does not alarm at zero");
+        Metric credit;
+        credit.kind = MetricKind::ApiCredit;
+        credit.state = MetricState::Current;
+        credit.remaining = 1.0;
+        credit.barFullAmount = 100.0;
+        credit.drawingDown = true;
+        credit.resetAt = open;
+        ProviderSnapshot dollars{"a", "A", true, {credit}};
+        check(!hasKind(alarms.observe(dollars), AlertKind::LowAlarm), "an API-credit balance does not alarm at 2%");
+    }
+
     const std::int64_t nowMs = 1'700'000'000'000LL;
     TokenRecord fresh;
     fresh.accessToken = "access-fresh";
@@ -1386,6 +1522,32 @@ int main() {
     check(kimiMerged.find("\"expires_at\":1738000900") != std::string::npos && kimiMerged.find("1738000900000") == std::string::npos,
           "Kimi write-back stores expires_at in seconds, as kimi-cli reads it");
     check(kimiMerged.find("\"scope\":\"kimi-code\"") != std::string::npos, "Kimi write-back keeps the CLI's other fields");
+    const std::string grokNew =
+        R"({"https://auth.x.ai::client-1":{"key":"grok-access","auth_mode":"oidc","create_time":"2026-11-26T06:16:24.704749739Z",)"
+        R"("user_id":"u1","email":"a@example.com","team_id":"t1","refresh_token":"grok-r","expires_at":"2026-11-26T12:16:24.704748719Z",)"
+        R"("oidc_issuer":"https://auth.x.ai","oidc_client_id":"client-1"}})";
+    const auto grokParsed = parseCliTokenRecord(CliCredentialFormat::GrokAuth, grokNew);
+    check(grokParsed.accessToken == "grok-access" && grokParsed.refreshToken == "grok-r" && grokParsed.teamId == "t1",
+          "Grok CLI issuer-keyed auth.json parses key and refresh token");
+    check(grokParsed.expiresAtMs == 1'795'695'384'704LL && grokParsed.observedAtMs == 1'795'673'784'704LL,
+          "Grok CLI expires_at and create_time RFC 3339 strings become milliseconds");
+    TokenRecord grokWinner;
+    grokWinner.accessToken = "grok-new";
+    grokWinner.refreshToken = "grok-r2";
+    grokWinner.expiresAtMs = 1'795'707'200'123LL;
+    grokWinner.observedAtMs = 1'795'698'400'000LL;
+    const auto grokMerged = mergeCliCredentialJson(CliCredentialFormat::GrokAuth, grokNew, grokWinner);
+    const auto grokReparsed = parseCliTokenRecord(CliCredentialFormat::GrokAuth, grokMerged);
+    check(grokReparsed.accessToken == "grok-new" && grokReparsed.refreshToken == "grok-r2"
+              && grokReparsed.expiresAtMs == grokWinner.expiresAtMs && grokReparsed.observedAtMs == grokWinner.observedAtMs,
+          "Grok write-back updates the issuer-keyed login in place");
+    check(grokMerged.find("\"access_token\"") == std::string::npos && grokMerged.find("\"email\":\"a@example.com\"") != std::string::npos
+              && grokMerged.find("\"expires_at\":\"2026-11-26T15:33:20.123Z\"") != std::string::npos,
+          "Grok write-back keeps the CLI layout, profile fields, and string expiry");
+    const auto grokLegacy = parseCliTokenRecord(CliCredentialFormat::GrokAuth,
+        R"({"access_token":"old-access","refresh_token":"old-r","expires_at":1795687851772,"account_id":"","team_id":""})");
+    check(grokLegacy.accessToken == "old-access" && grokLegacy.expiresAtMs == 1'795'687'851'772LL,
+          "legacy root-level Grok auth.json still parses");
     check(wslUserSettingKey("Ubuntu-24.04", "albert") == "WslUser.Ubuntu-24.04/albert",
           "WSL user setting key is distro/user");
     check(quoteWindowsCommandLineArgument(L"Ubuntu 24.04") == L"\"Ubuntu 24.04\"",
