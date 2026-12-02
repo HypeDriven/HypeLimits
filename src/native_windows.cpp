@@ -4369,7 +4369,7 @@ void App::renderMonitorBitmap() {
             DeleteObject(track);
             if (const auto fraction = metric.remainingFraction()) {
                 RECT fill = bar;
-                fill.right = fill.left + static_cast<LONG>((fill.right - fill.left) * *fraction);
+                fill.right = fill.left + barFillWidth(fill.right - fill.left, *fraction, 2 * s);
                 HBRUSH color = CreateSolidBrush(flashing ? (alarmFlash ? kAlarmRowFill : kResetRowFill)
                     : (authFailed ? kAuthRowText : shade(remainingColor(*fraction, activity))));
                 FillRect(mem, &fill, color);

@@ -210,6 +210,14 @@ AggregateStatus aggregateStatus(const std::vector<ProviderSnapshot>& providers, 
     return result;
 }
 
+int barFillWidth(int width, double remaining, int minGap) {
+    if (width <= 0 || !std::isfinite(remaining) || remaining <= 0.0) return 0;
+    if (remaining >= 1.0) return width;
+    const int fill = static_cast<int>(width * remaining);
+    if (minGap <= 0 || width <= 2 * minGap) return fill;
+    return std::clamp(fill, minGap, width - minGap);
+}
+
 RgbColor statusColor(double remaining) {
     remaining = std::clamp(remaining, 0.0, 1.0);
     if (remaining >= 0.5) {

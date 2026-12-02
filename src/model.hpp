@@ -110,6 +110,9 @@ struct RgbColor {
                                             bool alreadyTried);
 [[nodiscard]] std::optional<std::string> extractAuthorizationCode(std::string_view text);
 [[nodiscard]] RgbColor statusColor(double remainingFraction);
+// Width of a bar's remaining fill in pixels. Any use leaves at least minGap of empty track, and any remaining
+// allowance keeps at least minGap of fill, so a tiny spend or a nearly spent allowance never looks full or empty.
+[[nodiscard]] int barFillWidth(int width, double remainingFraction, int minGap);
 inline constexpr std::chrono::seconds kUsageActivityFade{60 * 60};
 
 // 1 right after a drawdown, easing to 0 across kUsageActivityFade.

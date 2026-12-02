@@ -1116,6 +1116,11 @@ int main() {
     check(usageActivityBrightness(recent - kUsageActivityFade, recent) == 0.0, "brightness is idle once the fade ends");
     const auto early = usageActivityBrightness(recent - kUsageActivityFade / 4, recent);
     check(early > halfway, "recent activity stays brighter than the midpoint");
+    check(barFillWidth(200, 1.0, 4) == 200 && barFillWidth(200, 0.0, 4) == 0, "unused and spent bars stay full and empty");
+    check(barFillWidth(200, 1.0 - 0.0457 / 100.0, 4) == 196, "a tiny spend leaves a visible sliver of track");
+    check(barFillWidth(200, 0.0001, 4) == 4, "a nearly spent allowance keeps a visible sliver of fill");
+    check(barFillWidth(200, 0.5, 4) == 100, "ordinary fractions are drawn to scale");
+    check(barFillWidth(6, 0.5, 4) == 3 && barFillWidth(0, 0.5, 4) == 0, "a bar too narrow for slivers is drawn to scale");
     Metric before = percentage(MetricKind::Session, 20, 100);
     Metric after = percentage(MetricKind::Session, 28, 100);
     check(usageDrewDownSince(before, after), "higher used counts as drawdown");
