@@ -2,6 +2,7 @@
 #include "alert_engine.hpp"
 #include "model.hpp"
 #include "provider_parsing.hpp"
+#include "running_agents.hpp"
 #include "token_sync.hpp"
 #include "windows_command_line.hpp"
 
@@ -1004,6 +1005,248 @@ void testActivityHistory() {
               "an extra account field yields an empty history");
     }
 }
+
+std::string pathKeyForTest(const std::filesystem::path& path) {
+    const auto normal = path.lexically_normal().generic_u8string();
+    return std::string(normal.begin(), normal.end());
+}
+
+void testRunningAgents() {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    const auto root = fs::temp_directory_path() / std::format("hl-agents-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto home = root / "home";
+    const auto now = std::chrono::time_point_cast<TimePoint::duration>(std::chrono::system_clock::now());
+    const auto write = [&](const fs::path& relative, std::string_view text, std::chrono::system_clock::duration age) {
+        const auto file = home / relative;
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << text;
+        fs::last_write_time(file, std::chrono::clock_cast<std::chrono::file_clock>(now - age));
+    };
+    const auto age = [&](const fs::path& relative, std::chrono::system_clock::duration by) {
+        fs::last_write_time(home / relative, std::chrono::clock_cast<std::chrono::file_clock>(now - by));
+    };
+    const std::string organization = "11111111-2222-3333-4444-555555555555";
+    const std::string session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const std::string owner = R"({"type":"session-owner","accountUuid":"99999999-2222-3333-4444-555555555555","organizationUuid":")"
+        + organization + "\"}\n";
+    write(".claude/projects/p/" + session + ".jsonl", "{}\n" + owner, 1min);
+    write(".claude/projects/p/" + session + "/subagents/agent-a.jsonl", "{}\n", 2min);
+    write(".claude/projects/p/" + session + "/subagents/agent-b.jsonl", "{}\n", 30min);
+    write(".claude/projects/p/" + session + "/tool-results/x.jsonl", "{}\n", 1min);
+    write(".claude/projects/q/ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl", "{}\n", 3min);
+    write(".codex/sessions/2026/12/03/rollout-a.jsonl", "{}\n", 1min);
+    write(".codex/sessions/2026/12/03/rollout-b.jsonl", "{}\n", 9min);
+    write(".grok/sessions/cwd/s1/updates.jsonl", "{}\n", 1min);
+    write(".grok/sessions/cwd/s1/events.jsonl", "{}\n", 1min);
+    write(".kimi-code/sessions/wd/session_1/agents/main/wire.jsonl", "{}\n", 1min);
+    write(".kimi-code/sessions/wd/session_1/agents/agent-0/wire.jsonl", "{}\n", 1min);
+    write(".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl", "{}\n", 1min);
+    write(".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl", "{}\n", 1min);
+    write(".vibe/logs/session/unified/v1/CURRENT", "{}", 1min);
+    write(".vibe/logs/session/unified/v1/chunks/c.json", "{}", 1min);
+    write(".vibe/logs/session/unified/v2/CURRENT", "{}", 2h);
+
+    AgentScanState state;
+    const fs::path homes[]{home};
+    check(scanAgentFiles(state, homes, now, true), "a home with CLI logs is scanned for agents");
+    const auto counts = runningAgentCounts(state, now);
+    const auto countOf = [&](std::string_view provider, std::string_view account) {
+        const auto found = std::ranges::find_if(counts, [&](const RunningAgentCount& count) {
+            return count.providerId == provider && count.accountId == account;
+        });
+        return found == counts.end() ? 0 : found->count;
+    };
+    check(countOf("anthropic", organization) == 2, "a Claude session and its fresh subagent count on its organization");
+    check(countOf("anthropic", "local") == 1, "a Claude transcript naming no organization counts as local");
+    check(countOf("openai", "local") == 2, "each Codex rollout within ten minutes is an agent");
+    check(countOf("xai", "local") == 1, "only Grok's updates log stands for its session");
+    check(countOf("moonshot", "local") == 2, "Kimi's main agent and subagent both count");
+    check(countOf("antigravity", "local") == 1, "only Antigravity's transcript counts");
+    check(countOf("mistral", "local") == 1, "a Vibe session folder counts once and an old one does not");
+
+    // A light scan finds a new subagent in a hot session folder and a new rollout in a hot day folder.
+    write(".claude/projects/p/" + session + "/subagents/agent-c.jsonl", "{}\n", 0min);
+    age(".claude/projects/p/" + session + "/subagents", 2h);
+    write(".codex/sessions/2026/12/03/rollout-c.jsonl", "{}\n", 0min);
+    age(".codex/sessions/2026/12/03", 2h);
+    check(scanAgentFiles(state, homes, now, false), "a light scan lists the hot folders");
+    const auto light = runningAgentCounts(state, now);
+    const auto lightOf = [&](std::string_view provider, std::string_view account) {
+        const auto found = std::ranges::find_if(light, [&](const RunningAgentCount& count) {
+            return count.providerId == provider && count.accountId == account;
+        });
+        return found == light.end() ? 0 : found->count;
+    };
+    check(lightOf("anthropic", organization) == 3, "a new subagent inherits its session's organization");
+    check(lightOf("openai", "local") == 3, "a light scan finds a new rollout");
+    check(runningAgentCounts(state, now + 11min).empty(), "agents idle for more than ten minutes stop counting");
+
+    // A cold folder that gained a new entry recently is still listed.
+    write(".grok/sessions/other/s2/updates.jsonl", "{}\n", 0min);
+    check(scanAgentFiles(state, homes, now, false), "a light scan runs again");
+    const auto fresh = runningAgentCounts(state, now);
+    check(std::ranges::any_of(fresh, [](const RunningAgentCount& count) { return count.providerId == "xai" && count.count == 2; }),
+          "a light scan descends into a newly created session folder");
+
+    {
+        // A session started on one login and resumed on another keeps naming its first owner.
+        const std::string moved = "66666666-2222-3333-4444-555555555555";
+        const std::string movedSession = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+        const auto credential = [](const std::string& id) {
+            return R"({"type":"attachment","attachment":{"type":"credential_org","organizationUuid":")" + id + "\"}}\n";
+        };
+        const auto file = ".claude/projects/r/" + movedSession + ".jsonl";
+        write(file, owner + credential(organization) + owner, 0min);
+        AgentScanState switched;
+        scanAgentFiles(switched, homes, now, true);
+        const auto before = runningAgentCounts(switched, now);
+        check(std::ranges::any_of(before, [&](const RunningAgentCount& count) { return count.accountId == organization && count.count == 4; }),
+              "a session-owner record and a matching credential count on that organization");
+        std::ofstream(home / file, std::ios::binary | std::ios::app) << credential(moved) << owner << R"({"partial":)";
+        scanAgentFiles(switched, homes, now, false);
+        const auto after = runningAgentCounts(switched, now);
+        check(std::ranges::any_of(after, [&](const RunningAgentCount& count) { return count.accountId == moved && count.count == 1; }),
+              "the latest credential organization wins over a repeated first session owner");
+        check(switched.claudeOwners.at(pathKeyForTest(home / file)).offset < fs::file_size(home / file),
+              "an unfinished line is read again on the next scan");
+        fs::remove(home / file);
+    }
+
+    {
+        // Agents that write no transcript are counted from their processes.
+        const auto args = [](std::initializer_list<std::string> list) { return std::vector<std::string>(list); };
+        check(agentProcessProvider(args({"/home/u/.local/bin/claude", "-p"})) == "anthropic", "a claude program is Claude Code");
+        check(agentProcessProvider(args({"C:\\Tools\\Claude.EXE"})) == "anthropic", "claude.exe is Claude Code");
+        check(agentProcessProvider(args({"node", "--no-warnings", "/g/node_modules/@anthropic-ai/claude-code/cli.js"})) == "anthropic",
+              "node running Claude Code's script is Claude Code");
+        check(agentProcessProvider(args({"node", "/g/bin/codex", "exec"})) == "openai", "node running codex is Codex");
+        check(agentProcessProvider(args({"/v/bin/codex-linux-sandbox", "codex"})).empty(), "Codex's sandbox helper is not an agent");
+        check(agentProcessProvider(args({"grep", "claude"})).empty(), "a command that mentions a CLI is not one");
+        check(!agentProcessPersists("anthropic", args({"claude", "-p", "--no-session-persistence"})),
+              "Claude without session persistence writes no transcript");
+        check(agentProcessPersists("anthropic", args({"claude", "-p", "--", "--no-session-persistence"})),
+              "a prompt after -- is not a flag");
+        check(!agentProcessPersists("openai", args({"codex", "exec", "--ephemeral"})), "an ephemeral Codex run writes no transcript");
+        check(agentProcessPersists("openai", args({"codex"})), "an interactive Codex writes a rollout");
+
+        const auto config = root / "wsl" / "home" / "u" / ".claude-work";
+        write(fs::relative(config, home) / "projects" / "p" / (session + ".jsonl"), owner, 1min);
+        write(fs::relative(config, home) / "projects" / "p" / session / "subagents" / "agent-z.jsonl", "{}\n", 1min);
+        std::vector<AgentProcess> processes{
+            // A script asking Claude without persistence, twice at once.
+            {"wsl", 10, 9, 1, args({"claude", "-p", "--no-session-persistence"}), {}, false},
+            {"wsl", 11, 9, 1, args({"claude", "-p", "--no-session-persistence"}), {}, false},
+            // Codex's node wrapper and the native binary it starts count once.
+            {"wsl", 20, 1, 1, args({"node", "/g/bin/codex", "exec", "--ephemeral"}), {}, false},
+            {"wsl", 21, 20, 1, args({"/v/bin/codex", "exec", "--ephemeral"}), {}, false},
+            // An interactive Claude writes transcripts, here under another config folder.
+            {"wsl", 30, 1, 1, args({"claude"}), config, false},
+            // A Claude this app may not open, such as one in another user's sandbox.
+            {"windows", 40, 1, 1, args({"claude.exe"}), {}, true},
+            {"windows", 50, 1, 1, args({"bash", "-c", "claude"}), {}, false},
+        };
+        AgentScanState scanned;
+        recordAgentProcesses(scanned, processes, now);
+        scanAgentFiles(scanned, homes, now, true);
+        const auto counted = runningAgentCounts(scanned, now);
+        const auto of = [&](std::string_view provider, std::string_view account) {
+            const auto found = std::ranges::find_if(counted, [&](const RunningAgentCount& count) {
+                return count.providerId == provider && count.accountId == account;
+            });
+            return found == counted.end() ? 0 : found->count;
+        };
+        check(of("anthropic", "local") == 1 + 2 + 1, "Claude agents without transcripts count on the selected account");
+        check(of("openai", "local") == 3 + 1, "a wrapped ephemeral Codex run counts once beside the home's rollouts");
+        check(of("anthropic", organization) == 3 + 2, "transcripts in a running agent's config folder are counted");
+
+        // The script runs one call at a time later on; its parent still counts as one agent until it goes quiet.
+        const std::vector<AgentProcess> later{{"wsl", 12, 9, 2, args({"claude", "-p", "--no-session-persistence"}), {}, false}};
+        recordAgentProcesses(scanned, later, now + 1min);
+        recordAgentProcesses(scanned, {}, now + 2min);
+        const auto quiet = runningAgentCounts(scanned, now + 2min);
+        check(std::ranges::any_of(quiet, [](const RunningAgentCount& count) { return count.providerId == "anthropic" && count.count >= 1; }),
+              "an agent seen between calls keeps counting within the window");
+        recordAgentProcesses(scanned, {}, now + 12min);
+        check(scanned.processAgents.empty(), "process agents unseen for the window stop counting");
+
+        // A WSL distro's processes are read through its /proc.
+        const auto distro = root / "distro";
+        const auto proc = [&](std::uint64_t pid, std::string_view cmdline, std::string_view stat, std::string_view environment) {
+            const auto folder = distro / "proc" / std::to_string(pid);
+            fs::create_directories(folder);
+            std::ofstream(folder / "cmdline", std::ios::binary) << cmdline;
+            std::ofstream(folder / "stat", std::ios::binary) << stat;
+            std::ofstream(folder / "environ", std::ios::binary) << environment;
+        };
+        using namespace std::string_literals;
+        proc(100, "claude\0-p\0--no-session-persistence\0"s, "100 (claude) S 99 100 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 5555 0 0"s,
+             "HOME=/home/u\0CLAUDE_CONFIG_DIR=/home/u/.claude-work\0"s);
+        proc(101, "codex\0exec\0--ephemeral\0"s, "101 (code x) S 1 101 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 6666 0 0"s, "HOME=/home/other\0"s);
+        proc(102, "bash\0"s, "102 (bash) S 1 102 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 7777 0 0"s, "HOME=/home/u\0"s);
+        fs::create_directories(distro / "proc" / "self");
+        LinuxProcessCache cache;
+        const LinuxProcessSource source{"distro", distro, {"/home/u"}};
+        const auto listed = listLinuxAgentProcesses(cache, source);
+        check(listed.size() == 1 && listed[0].pid == 100 && listed[0].parentPid == 99 && listed[0].start == 5555,
+              "only the user's agent CLI processes are listed, with their parent and start");
+        check(listed.size() == 1 && listed[0].configDir == distro / "home/u/.claude-work", "a Linux config folder opens under the distro root");
+        fs::remove_all(distro / "proc" / "100");
+        proc(103, "claude\0"s, "103 (claude) S 1 103 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 8888 0 0"s, "HOME=/home/u\0"s);
+        const auto relisted = listLinuxAgentProcesses(cache, source);
+        check(relisted.size() == 1 && relisted[0].pid == 103 && !cache.entries.contains(100), "an exited process leaves the cache");
+    }
+
+    const fs::path missing[]{root / "missing"};
+    AgentScanState empty;
+    check(!scanAgentFiles(empty, missing, now, true), "a missing home is not scanned");
+    std::error_code error;
+    fs::remove_all(root, error);
+}
+
+void testAgentHistory() {
+    using namespace std::chrono_literals;
+    const TimePoint base{std::chrono::seconds{1'800'000'000}};
+    AgentHistory history;
+    check(history.record(base, {{"anthropic/0", 2}, {"openai/1", 0}}), "the first scan starts a segment");
+    check(!history.record(base + 1min, {{"anthropic/0", 2}}), "an unchanged scan extends the segment");
+    check(history.segments().size() == 1 && history.segments()[0].end == base + 1min
+              && !history.segments()[0].counts.contains("openai/1"),
+          "a quiet account is not stored");
+    check(history.record(base + 2min, {{"anthropic/0", 2}, {"openai/1", 1}}), "a changed count starts a segment");
+    check(!history.record(base + 3min, {{"anthropic/0", 2}, {"openai/1", 1}}), "the new counts extend");
+    check(!history.record(base + 90s, {{"anthropic/0", 9}}), "a scan older than the latest one is ignored");
+    check(history.record(base + 1h, {{"anthropic/0", 2}, {"openai/1", 1}}), "a long pause starts a segment even when nothing changed");
+
+    check(history.runs({}, base - 1h, base + 2h).size() == 1, "a lone scan after a pause draws no line");
+    check(!history.record(base + 61min, {{"anthropic/0", 2}, {"openai/1", 1}}), "scans after the pause extend");
+    const auto total = history.runs({}, base - 1h, base + 2h);
+    check(total.size() == 2 && total[1].front().at == base + 1h, "a pause in scanning splits the line");
+    check(total[0].size() == 3 && total[0][0].at == base && total[0][0].count == 2 && total[0][1].at == base + 2min
+              && total[0][1].count == 3 && total[0][2].at == base + 3min && total[0][2].count == 3,
+          "the total steps up where the new agent was first seen and ends at the last scan");
+    const auto codex = history.runs("openai/1", base - 1h, base + 2h);
+    check(!codex.empty() && codex[0][0].count == 0 && codex[0][1].count == 1, "an account line starts at zero before its agents");
+    const auto clipped = history.runs("anthropic/0", base + 150s, base + 170s);
+    check(clipped.size() == 1 && clipped[0].front().at == base + 150s && clipped[0].back().at == base + 170s,
+          "a run is clipped to the graph's span");
+    check(history.accounts(base) == std::vector<std::string>{"anthropic/0", "openai/1"}, "accounts list every key seen");
+
+    const auto restored = parseAgentHistory(serializeAgentHistory(history));
+    check(restored.segments().size() == history.segments().size()
+              && restored.segments()[1].counts == history.segments()[1].counts
+              && restored.segments()[2].start == base + 1h,
+          "agent history round-trips");
+    check(parseAgentHistory("HLAH1\n10 5\n").segments().empty(), "a segment ending before it starts is rejected");
+    check(parseAgentHistory("HLAH1\n10 20 anthropic/0=x\n").segments().empty(), "a bad count is rejected");
+    check(parseAgentHistory("HLAH1\n10 20 C:\\logs=1\n").segments().empty(), "a key that is not an account is rejected");
+    check(parseAgentHistory("nope").segments().empty(), "an unknown format is empty");
+
+    history.prune(base + 61min + kAgentHistorySpan - 1min);
+    check(history.segments().size() == 1, "segments older than the graph's span are dropped");
+    history.prune(base);
+    check(history.segments().empty(), "segments after now are dropped after the clock moves back");
+}
 } // namespace
 
 int main() {
@@ -1228,8 +1471,45 @@ int main() {
         settleRateLimit(read, true, recent);
         check(!read.rateLimitedUntil && read.rateLimitStreak == 0 && !read.pendingRetryAfter,
               "data from any endpoint clears the limit");
+        read.rateLimitStreak = 3;
+        settleRateLimit(read, true, recent);
+        check(!read.rateLimitedUntil && read.rateLimitStreak == 2, "data eases the 429 streak down one step at a time");
         settleRateLimit(read, false, recent);
         check(!read.rateLimitedUntil, "a read that failed without a 429 sets no limit");
+    }
+    {
+        using std::chrono::minutes;
+        check(rateLimitRecoverySpacing(0) == std::chrono::seconds{0}, "no 429 history means no extra spacing");
+        check(rateLimitRecoverySpacing(1) == minutes{5} && rateLimitRecoverySpacing(3) == minutes{20}
+                  && rateLimitRecoverySpacing(40) == minutes{60},
+              "recovery spacing steps down from the cooldown and never exceeds an hour");
+        const auto poll = std::chrono::seconds{minutes{4}};
+        check(idleAccountInterval(poll) == minutes{30} && idleAccountInterval(std::chrono::hours{2}) == std::chrono::hours{2},
+              "idle accounts are read every 30 minutes, never more often than the poll interval");
+        ProviderSnapshot idle;
+        idle.metrics = {percentage(MetricKind::Weekly, 10.0, 100.0)};
+        const auto read = recent - minutes{5};
+        check(!accountUsageReadDue(idle, false, false, read, recent, poll), "an idle account is not read every poll");
+        check(accountUsageReadDue(idle, false, false, recent - minutes{30}, recent, poll), "an idle account is read every 30 minutes");
+        check(accountUsageReadDue(idle, false, false, std::nullopt, recent, poll), "an account never read this run is read");
+        check(accountUsageReadDue(idle, true, false, read, recent, poll), "the selected account follows the poll interval");
+        check(accountUsageReadDue(idle, false, true, read, recent, poll), "a manual refresh reads every account");
+        ProviderSnapshot drawing = idle;
+        drawing.metrics[0].lastDrawdownAt = recent - minutes{10};
+        check(accountUsageReadDue(drawing, false, false, read, recent, poll), "an account drawing down follows the poll interval");
+        drawing.metrics[0].lastDrawdownAt = recent - minutes{45};
+        check(!accountUsageReadDue(drawing, false, false, read, recent, poll), "an old drawdown does not count");
+        ProviderSnapshot stale = idle;
+        stale.metrics[0].state = MetricState::Stale;
+        check(accountUsageReadDue(stale, false, false, read, recent, poll), "an account without a current reading is retried");
+        ProviderSnapshot recovering = idle;
+        recovering.rateLimitStreak = 3;
+        check(!accountUsageReadDue(recovering, true, false, recent - minutes{15}, recent, poll),
+              "an account recovering from 429s is read less often, even when selected");
+        check(accountUsageReadDue(recovering, true, false, recent - minutes{20}, recent, poll),
+              "recovery spacing ends");
+        check(accountUsageReadDue(recovering, true, true, recent - minutes{1}, recent, poll),
+              "a manual refresh is not held back by recovery spacing");
     }
     check(parseRetryAfter("172800") == std::chrono::hours{48}, "Retry-After can exceed a day");
     const auto receivedAt = *parseTimestamp("2026-10-21T07:21:01Z");
@@ -1313,6 +1593,13 @@ int main() {
 
     const auto grok = parseGrokBilling(R"({"config":{"monthlyLimit":{"val":60000},"used":{"val":4277},"billingPeriodEnd":"2026-06-01T00:00:00Z"}})");
     check(grok && grok->weekly && grok->weekly->used == 4277.0 && grok->weekly->capacity == 60000.0, "Grok billing credits parse");
+    const auto grokFresh = parseGrokBilling(R"({"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-12-03T06:13:12.942+00:00","end":"2026-12-10T06:13:12.942+00:00"},"isUnifiedBillingUser":true,"prepaidBalance":{"val":0},"billingPeriodStart":"2026-12-03T06:13:12.942+00:00","billingPeriodEnd":"2026-12-10T06:13:12.942+00:00"}})");
+    check(grokFresh && grokFresh->weekly && grokFresh->weekly->used == 0.0 && grokFresh->weekly->resetAt,
+          "a Grok credits period with no percentage is a fresh period with nothing used");
+    const auto grokUsed = parseGrokBilling(R"({"config":{"creditUsagePercent":37.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-10T06:13:12Z"},"billingPeriodEnd":"2026-12-10T06:13:12Z"}})");
+    check(grokUsed && grokUsed->weekly && std::abs(grokUsed->weekly->used - 37.5) < 0.001, "a Grok credits percentage still parses");
+    check(!parseGrokBilling(R"({"config":{"monthlyLimit":{"val":0},"used":{"val":0},"onDemandCap":{"val":0}}})"),
+          "Grok's empty pay-per-use view is still no data");
 
     const auto xaiPrepaid = parseXaiPrepaidBalance(R"({"changes":[],"total":{"val":"-4500"}})");
     check(xaiPrepaid && std::abs(xaiPrepaid->amount - 45.0) < 0.001 && xaiPrepaid->currency == "$", "xAI prepaid ledger cents parse");
@@ -1863,6 +2150,8 @@ int main() {
     check(!shouldBackgroundSyncProvider(false, false), "disabled disconnected providers stay unsynced");
 
     testActivityHistory();
+    testRunningAgents();
+    testAgentHistory();
 
     if (failures == 0) {
         std::cout << "All core tests passed\n";

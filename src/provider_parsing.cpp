@@ -471,6 +471,9 @@ std::optional<ProviderUsage> parseGrokBilling(std::string_view json) {
     const auto configAt = json.find("\"config\"");
     const std::size_t start = configAt == std::string_view::npos ? 0 : configAt;
     auto used = objectNumber(json, "creditUsagePercent", start);
+    // The credits view leaves out a zero percentage, as protobuf JSON leaves out every zero number. A response that
+    // names its usage period with no percentage is therefore a fresh period with nothing used, not missing data.
+    if (!used && json.find("\"currentPeriod\"", start) != std::string_view::npos) used = 0.0;
     auto reset = parseTimestamp(stringAt(json, "billingPeriodEnd", start));
     if (!reset) reset = parseTimestamp(stringAt(json, "end", start));
     if (used && *used >= 0.0) {

@@ -1,4 +1,5 @@
 #include "activity_history.hpp"
+#include "running_agents.hpp"
 #include "alert_engine.hpp"
 #include "auto_reauth.hpp"
 #include "browser_cookies.hpp"
@@ -32,6 +33,7 @@
 #include <uxtheme.h>
 #include <netioapi.h>
 #include <bcrypt.h>
+#include <tlhelp32.h>
 
 #ifndef PROCESS_POWER_THROTTLING_CURRENT_VERSION
 #define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
@@ -81,12 +83,35 @@ constexpr UINT kNetworkChangedMessage = WM_APP + 3;
 constexpr UINT kAutoReauthMessage = WM_APP + 4;
 constexpr UINT kSessionLogMessage = WM_APP + 5;
 constexpr UINT kUsageRateLimitedMessage = WM_APP + 6;
+constexpr UINT kAgentScanMessage = WM_APP + 7;
 constexpr UINT_PTR kPollTimer = 1;
+// A poll that never reached a provider (no HTTP answer) is retried once after this, without backing off.
+constexpr ULONGLONG kUnreachableRetryMs = 60000;
+// Other failed polls back off to at most 4 intervals (1 << 2).
+constexpr unsigned int kMaxFailureStreak = 2;
 constexpr UINT_PTR kFlashTimer = 2;
 constexpr UINT_PTR kActivityTimer = 3;
 constexpr UINT kActivityTimerMs = 2000;
 constexpr UINT_PTR kTrayRetryTimer = 4;
 constexpr UINT kTrayRetryTimerMs = 5000;
+// A light agent scan lists only folders with recent agents, so it can run more often than the full scan on each poll.
+constexpr UINT_PTR kAgentScanTimer = 5;
+constexpr UINT kAgentScanTimerMs = 60000;
+constexpr COLORREF kAgentCountText = RGB(122, 196, 255);
+constexpr int kAgentCountGap = 12;
+constexpr int kAgentsLogicalWidth = 600;
+constexpr int kAgentsLogicalHeight = 280;
+constexpr int kAgentsMinWindowWidth = 360;
+constexpr RECT kAgentsPlot{44, 48, kAgentsLogicalWidth - 18, kAgentsLogicalHeight - 34};
+// How close, in logical pixels, the pointer must be to a line to name it.
+constexpr double kAgentLineHit = 5.0;
+// While counts hold steady the history is still saved this often, so a crash loses little of the graph.
+constexpr auto kAgentHistorySaveInterval = std::chrono::minutes{10};
+constexpr COLORREF kAgentTotalLine = RGB(236, 238, 242);
+constexpr COLORREF kAgentAccountLines[] = {
+    RGB(122, 196, 255), RGB(255, 168, 86), RGB(132, 222, 140), RGB(236, 128, 204),
+    RGB(250, 218, 96), RGB(166, 152, 255), RGB(104, 222, 210), RGB(255, 118, 118),
+};
 constexpr ULONGLONG kResetFlashMs = 2000;
 constexpr COLORREF kResetRowBackground = RGB(36, 214, 78);
 constexpr COLORREF kResetRowText = RGB(255, 255, 255);
@@ -152,6 +177,7 @@ enum ControlId {
     IdTrayOptions,
     IdTrayActivity,
     IdTrayQuit,
+    IdTrayAgents,
     IdWslUserFirst = 500,
 };
 
@@ -166,6 +192,8 @@ struct ProviderDefinition {
 struct MonitorAccount {
     DWORD slot{};
     ProviderSnapshot snapshot;
+    // When this run last asked for the account's usage; empty until then, so every account is read once after launch.
+    std::optional<TimePoint> lastUsageRead;
 };
 
 struct Provider {
@@ -176,6 +204,8 @@ struct Provider {
     // Backoff is per provider, so one broken login cannot slow polling for every other account.
     unsigned int failureStreak{0};
     ULONGLONG nextPollTick{0};
+    // A poll that never reached the provider gets one quick retry; this stays set until a poll reaches it.
+    bool unreachableRetried{false};
     bool polling{false};
     std::optional<std::string> cliLoginsSeen;
 };
@@ -262,6 +292,29 @@ struct ActivityLayout {
     int width{760};
     int height{280};
     std::vector<ActivityHit> hits;
+};
+
+// A point on an agents graph line, in logical pixels. count is the value along the stretch that ends here.
+struct AgentsPoint {
+    double x{};
+    double y{};
+    int count{};
+};
+
+struct AgentsLine {
+    std::string key;
+    std::wstring label;
+    COLORREF color{};
+    bool total{false};
+    std::vector<std::vector<AgentsPoint>> polylines;
+};
+
+struct AgentsLayout {
+    TimePoint from{};
+    TimePoint to{};
+    int maxCount{1};
+    std::optional<int> current;
+    std::vector<AgentsLine> lines;
 };
 
 DWORD readDword(const wchar_t* name, DWORD fallback) {
@@ -1389,6 +1442,62 @@ Metric initialMetric(std::wstring_view id, MetricKind kind) {
     return unsupportedMetric(kind);
 }
 
+// Rolling record of every HTTPS request and poll outcome: %LOCALAPPDATA%\HypeLimits\poll.log, with one older file
+// kept as poll.log.1. Hosts, paths without query strings, statuses and error codes only; never tokens or bodies.
+std::mutex pollLogMutex;
+
+std::filesystem::path pollLogFile() {
+    static const std::filesystem::path path = [] {
+        PWSTR local{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) || !local) return std::filesystem::path{};
+        std::filesystem::path root = std::filesystem::path(local) / "HypeLimits";
+        CoTaskMemFree(local);
+        std::error_code ignored;
+        std::filesystem::create_directories(root, ignored);
+        return root / "poll.log";
+    }();
+    return path;
+}
+
+void appendPollLog(std::string_view line) {
+    const auto path = pollLogFile();
+    if (path.empty()) return;
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    const std::string text = std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}\r\n", local.wYear, local.wMonth, local.wDay,
+                                         local.wHour, local.wMinute, local.wSecond, line);
+    const std::scoped_lock lock(pollLogMutex);
+    std::error_code error;
+    if (std::filesystem::file_size(path, error) > 512 * 1024 && !error) {
+        auto older = path;
+        older += ".1";
+        std::filesystem::rename(path, older, error);
+    }
+    const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written{};
+    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
+constexpr std::string_view kUnreachablePrefix = "The provider could not be reached";
+
+// Why a request got no HTTP answer, short enough for a tooltip.
+std::string transportError(DWORD code) {
+    std::string reason;
+    switch (code) {
+    case ERROR_WINHTTP_TIMEOUT: reason = "timed out"; break;
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED: reason = "name not resolved"; break;
+    case ERROR_WINHTTP_CANNOT_CONNECT: reason = "could not connect"; break;
+    case ERROR_WINHTTP_CONNECTION_ERROR: reason = "connection dropped"; break;
+    case ERROR_WINHTTP_SECURE_FAILURE: reason = "TLS failure"; break;
+    default: break;
+    }
+    if (reason.empty()) return std::format("{} (Windows error {}).", kUnreachablePrefix, code);
+    return std::format("{} ({}, Windows error {}).", kUnreachablePrefix, reason, code);
+}
+
 struct HttpResponse {
     DWORD status{};
     std::string body;
@@ -1410,6 +1519,7 @@ struct HttpRequest {
 
 HttpResponse httpsRequest(const HttpRequest& spec) {
     HttpResponse result;
+    const ULONGLONG startedTick = GetTickCount64();
     HINTERNET session = WinHttpOpen(L"HypeLimits/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) { result.error = "Could not initialize Windows networking."; return result; }
@@ -1473,12 +1583,15 @@ HttpResponse httpsRequest(const HttpRequest& spec) {
             result.body.resize(oldSize + read);
         }
     } else {
-        result.error = "The secure request failed.";
+        result.error = transportError(GetLastError());
     }
     if (request) WinHttpCloseHandle(request);
     if (connection) WinHttpCloseHandle(connection);
     WinHttpCloseHandle(session);
     SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
+    const std::wstring_view path = std::wstring_view(spec.path).substr(0, spec.path.find(L'?'));
+    appendPollLog(std::format("http {} {}{} -> {} {}ms{}", utf8(spec.method), utf8(spec.host), utf8(path), result.status,
+                              GetTickCount64() - startedTick, result.status ? std::string{} : " " + result.error));
     return result;
 }
 
@@ -3171,6 +3284,7 @@ void fetchProviderUsage(std::wstring_view credentialId, AuthMaterial& auth, Prov
             }
         }
     }
+    snapshot.lastReadUnreachable = !gotData && !authenticationRejected && lastStatus == 0 && lastError.starts_with(kUnreachablePrefix);
     finishRefresh(snapshot, gotData, authenticationRejected, lastStatus, lastError);
     for (auto& metric : snapshot.metrics) metric.recordAllowanceReading(now);
 }
@@ -3241,6 +3355,10 @@ COLORREF remainingColor(double remaining, double activity = 0.0) {
     return RGB(color.red, color.green, color.blue);
 }
 
+ULONGLONG pollIntervalMs() {
+    return static_cast<ULONGLONG>(std::clamp<DWORD>(readDword(L"PollingMinutes", 5), 1, 1440)) * 60000ULL;
+}
+
 std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snapshot, const Metric& metric, DWORD slot) {
     std::wstring text = provider.definition.name + L" — " + accountLabel(provider.definition.id, slot) + L" — " + metricTitle(provider.definition.id, metric.kind) + L"\r\n";
     const auto now = std::chrono::system_clock::now();
@@ -3270,6 +3388,13 @@ std::wstring tooltipText(const Provider& provider, const ProviderSnapshot& snaps
         text += (*metric.resetAt <= now ? L"Reset passed: " : L"Resets: ") + formatTime(metric.resetAt) + L"\r\n";
     }
     if (snapshot.lastSuccessfulRefresh) text += L"Last refreshed: " + formatTime(snapshot.lastSuccessfulRefresh) + L"\r\n";
+    if (provider.monitorAccounts.size() > 1 && slot != activeAccount(provider.definition.id) && metric.state == MetricState::Current) {
+        const auto poll = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds{pollIntervalMs()});
+        const auto idle = idleAccountInterval(poll);
+        if (!accountUsageReadDue(snapshot, false, false, now, now, poll)) {
+            text += std::format(L"Not in use: checked every {} min\r\n", std::chrono::duration_cast<std::chrono::minutes>(idle).count());
+        }
+    }
     if (metric.lastDrawdownAt) text += L"Last usage increase seen: " + formatTime(metric.lastDrawdownAt) + L"\r\n";
     text += L"Status: " + stateName(metric.state);
     if (!metric.diagnostic.empty()) text += L"\r\n" + wide(metric.diagnostic);
@@ -3290,10 +3415,12 @@ private:
     static LRESULT CALLBACK optionsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK activityProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK agentsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT onOptions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT onAgents(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
     void createProviders();
     void seedMonitorAccounts(Provider& provider);
@@ -3319,6 +3446,8 @@ private:
     [[nodiscard]] ResizeEdge activityResizeEdgeAt(POINT client) const;
     bool refresh(bool queueIfBusy = false, bool scheduled = false);
     void startSessionLogScan();
+    void startAgentScan(bool full);
+    [[nodiscard]] int runningAgentsFor(const Provider& provider, DWORD slot) const;
     void armPollTimer();
     void connectProvider();
     void addAccount();
@@ -3339,6 +3468,15 @@ private:
     void renderActivityBitmap();
     void destroyActivityBitmap();
     void syncActivityWindowSize();
+    void toggleAgents();
+    void paintAgents();
+    [[nodiscard]] AgentsLayout layoutAgents() const;
+    void renderAgentsBitmap();
+    void destroyAgentsBitmap();
+    void syncAgentsWindowSize(int width);
+    void recordAgentHistory(TimePoint at);
+    void saveAgentHistory();
+    void updateAgentsHover(POINT client);
     void updateTrayIcon();
     HICON createGaugeIcon(std::optional<double> remaining);
     void activateTooltip(POINT clientPoint);
@@ -3365,6 +3503,8 @@ private:
     HWND floatingWindow_{};
     HWND optionsWindow_{};
     HWND activityWindow_{};
+    HWND agentsWindow_{};
+    HWND agentsTooltip_{};
     HWND tooltip_{};
     HWND tab_{};
     HWND status_{};
@@ -3427,6 +3567,31 @@ private:
     std::vector<std::pair<std::string, double>> claudeLocalTotals_;
     std::jthread sessionScanThread_;
     std::atomic_bool sessionScanRunning_{false};
+    // Owned by the agent scan thread while it runs.
+    AgentScanState agentScanState_;
+    // Per WSL distro; used only by the agent scan thread.
+    std::map<std::string, LinuxProcessCache> linuxProcessCaches_;
+    std::jthread agentScanThread_;
+    std::atomic_bool agentScanRunning_{false};
+    std::atomic_bool agentFullScanQueued_{false};
+    std::vector<RunningAgentCount> runningAgents_;
+    // From the last session-log scan, to put a Claude agent on the saved login for its organization.
+    std::vector<OrganizationAccountLink> claudeLinks_;
+    std::vector<SavedAccountSlot> claudeSlots_;
+    AgentHistory agentHistory_;
+    TimePoint agentHistorySavedAt_{};
+    HBITMAP agentsBitmap_{};
+    int agentsBmpW_{};
+    int agentsBmpH_{};
+    bool agentsDragging_{false};
+    bool agentsResizing_{false};
+    bool agentsTracking_{false};
+    POINT agentsDragStart_{};
+    POINT agentsWindowStart_{};
+    int agentsResizeStartWidth_{};
+    // Lines under the pointer, by key; the total line's key is empty.
+    std::vector<std::string> agentsHover_;
+    std::wstring agentsTooltipText_;
     std::optional<CivilDay> activityHoverDay_;
     ActivityFocus activityFocus_;
     bool activityTracking_{false};
@@ -3506,6 +3671,15 @@ LRESULT CALLBACK App::activityProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+LRESULT CALLBACK App::agentsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    if (auto* self = appFrom(hwnd)) return self->onAgents(hwnd, message, wParam, lParam);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
 std::vector<DWORD> listAccountSlots(std::wstring_view id) {
     std::vector<DWORD> slots;
     if (managedAccounts(id)) {
@@ -3535,11 +3709,12 @@ void saveUsageCooldown(std::wstring_view id, DWORD slot, const ProviderSnapshot&
     if (snapshot.rateLimitedUntil) {
         const auto seconds = std::chrono::ceil<std::chrono::seconds>(*snapshot.rateLimitedUntil).time_since_epoch().count();
         writeQword(deadline.c_str(), static_cast<ULONGLONG>(seconds));
-        writeDword(streak.c_str(), snapshot.rateLimitStreak);
     } else {
         deleteSetting(deadline.c_str());
-        deleteSetting(streak.c_str());
     }
+    // The streak outlives the deadline: it spaces reads while the account recovers (rateLimitRecoverySpacing).
+    if (snapshot.rateLimitStreak > 0) writeDword(streak.c_str(), snapshot.rateLimitStreak);
+    else deleteSetting(streak.c_str());
 }
 
 void restoreUsageCooldown(ProviderSnapshot& snapshot, std::wstring_view id, DWORD slot) {
@@ -3609,6 +3784,10 @@ void App::seedMonitorAccounts(Provider& provider) {
     for (const DWORD slot : slots) {
         MonitorAccount row;
         row.slot = slot;
+        if (const auto previous = std::ranges::find(provider.monitorAccounts, slot, &MonitorAccount::slot);
+            previous != provider.monitorAccounts.end()) {
+            row.lastUsageRead = previous->lastUsageRead;
+        }
         if (slot == active) {
             row.snapshot = provider.snapshot;
         } else {
@@ -3638,6 +3817,10 @@ void App::seedMonitorAccounts(Provider& provider) {
 std::vector<MonitorAccount> monitorRowsFor(const Provider& provider) {
     if (!provider.monitorAccounts.empty()) return provider.monitorAccounts;
     return {{activeAccount(provider.definition.id), provider.snapshot}};
+}
+
+std::wstring runningAgentsLabel(int count) {
+    return std::to_wstring(count);
 }
 
 std::wstring monitorRowLabel(const Provider& provider, const MonitorAccount& account, const ProviderSnapshot& snapshot) {
@@ -3751,10 +3934,12 @@ bool App::initialize(HINSTANCE instance) {
         LoadCursorW(nullptr, IDC_ARROW), darkBrush_, nullptr, L"HypeLimitsOptions", nullptr};
     const WNDCLASSEXW activityClass{sizeof(WNDCLASSEXW), CS_DBLCLKS, activityProc, 0, 0, instance_, nullptr,
         LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, L"HypeLimitsActivity", nullptr};
+    const WNDCLASSEXW agentsClass{sizeof(WNDCLASSEXW), CS_DBLCLKS, agentsProc, 0, 0, instance_, nullptr,
+        LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, L"HypeLimitsAgents", nullptr};
     const WNDCLASSEXW trayClass{sizeof(WNDCLASSEXW), 0, trayProc, 0, 0, instance_, nullptr,
         nullptr, nullptr, nullptr, L"HypeLimitsTray", nullptr};
     if (!RegisterClassExW(&floatingClass) || !RegisterClassExW(&optionsClass) || !RegisterClassExW(&activityClass)
-        || !RegisterClassExW(&trayClass)) return false;
+        || !RegisterClassExW(&agentsClass) || !RegisterClassExW(&trayClass)) return false;
 
     // Explorer broadcasts TaskbarCreated to top-level windows.
     trayWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, trayClass.lpszClassName, kAppName, WS_POPUP, 0, 0, 0, 0,
@@ -3774,11 +3959,18 @@ bool App::initialize(HINSTANCE instance) {
     activityWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | (readDword(L"AlwaysOnTop", 1) ? WS_EX_TOPMOST : 0),
         activityClass.lpszClassName, L"HypeLimits Activity", WS_POPUP, activityX, activityY, activityWidth, 240,
         nullptr, nullptr, instance_, this);
-    if (!trayWindow_ || !floatingWindow_ || !optionsWindow_ || !activityWindow_) return false;
+    const int agentsWidth = std::max(static_cast<int>(readDword(L"AgentsWidth", kAgentsLogicalWidth)), kAgentsMinWindowWidth);
+    agentsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | (readDword(L"AlwaysOnTop", 1) ? WS_EX_TOPMOST : 0),
+        agentsClass.lpszClassName, L"HypeLimits Agents", WS_POPUP, static_cast<int>(readDword(L"AgentsX", 60)),
+        static_cast<int>(readDword(L"AgentsY", 200)), agentsWidth, agentsWidth * kAgentsLogicalHeight / kAgentsLogicalWidth,
+        nullptr, nullptr, instance_, this);
+    if (!trayWindow_ || !floatingWindow_ || !optionsWindow_ || !activityWindow_ || !agentsWindow_) return false;
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(optionsWindow_, 20, &dark, sizeof(dark));
     activityHistory_ = parseTokenHistory(utf8(readString(L"ActivityHistory")));
+    agentHistory_ = parseAgentHistory(utf8(readString(L"AgentHistory")));
+    agentHistory_.prune(std::chrono::system_clock::now());
     createOptionsControls();
     RECT optionsClient{};
     GetClientRect(optionsWindow_, &optionsClient);
@@ -3809,6 +4001,7 @@ bool App::initialize(HINSTANCE instance) {
 
     updateAll();
     armPollTimer();
+    SetTimer(trayWindow_, kAgentScanTimer, kAgentScanTimerMs, nullptr);
     refresh();
 
     syncActivityWindowSize();
@@ -3820,6 +4013,11 @@ bool App::initialize(HINSTANCE instance) {
     if (!MonitorFromRect(&activityRect, MONITOR_DEFAULTTONULL)) SetWindowPos(activityWindow_, nullptr, 30, 160, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     if (readDword(L"MonitorVisible", 1)) ShowWindow(floatingWindow_, SW_SHOWNOACTIVATE);
     if (readDword(L"ActivityVisible", 0)) ShowWindow(activityWindow_, SW_SHOWNOACTIVATE);
+    syncAgentsWindowSize(agentsWidth);
+    RECT agentsRect{};
+    GetWindowRect(agentsWindow_, &agentsRect);
+    if (!MonitorFromRect(&agentsRect, MONITOR_DEFAULTTONULL)) SetWindowPos(agentsWindow_, nullptr, 60, 200, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    if (readDword(L"AgentsVisible", 0)) ShowWindow(agentsWindow_, SW_SHOWNOACTIVATE);
     return true;
 }
 
@@ -4186,7 +4384,14 @@ void App::layoutMonitor() {
             const std::wstring label = monitorRowLabel(provider, account, account.snapshot);
             SIZE size{};
             GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
-            maxText = std::max(maxText, static_cast<int>(size.cx));
+            int width = static_cast<int>(size.cx);
+            if (const int agents = runningAgentsFor(provider, account.slot); agents > 0) {
+                const auto count = runningAgentsLabel(agents);
+                SIZE countSize{};
+                GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &countSize);
+                width += kAgentCountGap + static_cast<int>(countSize.cx);
+            }
+            maxText = std::max(maxText, width);
         }
     }
 
@@ -4354,6 +4559,13 @@ void App::renderMonitorBitmap() {
         const std::wstring rowLabel = monitorRowLabel(provider, account, account.snapshot);
         RECT nameRect = scaled({10, y, logicalWidth_ - 10, y + 20});
         DrawTextW(mem, rowLabel.c_str(), -1, &nameRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        if (const int agents = runningAgentsFor(provider, account.slot); agents > 0) {
+            const auto previous = GetTextColor(mem);
+            if (!flashing && !authFailed) SetTextColor(mem, shade(kAgentCountText));
+            const auto count = runningAgentsLabel(agents);
+            DrawTextW(mem, count.c_str(), -1, &nameRect, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            SetTextColor(mem, previous);
+        }
         y += 20;
         bool drewBar = false;
         for (const auto& metric : account.snapshot.metrics) {
@@ -4503,8 +4715,8 @@ std::filesystem::path sessionLogCacheFile() {
     return path;
 }
 
-void App::startSessionLogScan() {
-    if (sessionScanRunning_.exchange(true)) return;
+// The Windows profile, and each WSL home included by the WSL CLI sync checkboxes.
+std::vector<std::filesystem::path> sessionLogHomes() {
     std::vector<std::filesystem::path> homes;
     const auto profile = userProfile();
     if (!profile.empty()) homes.emplace_back(profile);
@@ -4514,6 +4726,221 @@ void App::startSessionLogScan() {
             if (wslHomeSyncEnabled(home) && !home.home.empty()) homes.emplace_back(home.home);
         }
     }
+    return homes;
+}
+
+using NtQueryInformationProcessFunction = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+NtQueryInformationProcessFunction ntQueryInformationProcess() {
+    static const auto function = reinterpret_cast<NtQueryInformationProcessFunction>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+    return function;
+}
+
+struct ProcessUnicodeString {
+    USHORT length;
+    USHORT maximumLength;
+    PWSTR buffer;
+};
+
+std::optional<std::wstring> processCommandLine(HANDLE process) {
+    const auto query = ntQueryInformationProcess();
+    if (!query) return std::nullopt;
+    constexpr ULONG kProcessCommandLineInformation = 60;
+    std::vector<std::byte> buffer(4096);
+    ULONG needed = 0;
+    LONG status = query(process, kProcessCommandLineInformation, buffer.data(), static_cast<ULONG>(buffer.size()), &needed);
+    if (status < 0 && needed > buffer.size() && needed <= 1024 * 1024) {
+        buffer.resize(needed);
+        status = query(process, kProcessCommandLineInformation, buffer.data(), static_cast<ULONG>(buffer.size()), &needed);
+    }
+    if (status < 0) return std::nullopt;
+    const auto* text = reinterpret_cast<const ProcessUnicodeString*>(buffer.data());
+    if (!text->buffer || text->length == 0) return std::wstring{};
+    return std::wstring(text->buffer, text->length / sizeof(wchar_t));
+}
+
+// One variable from another 64-bit process's environment block, read through its process parameters.
+std::wstring processEnvironmentValue(HANDLE process, std::wstring_view name) {
+#if defined(_M_X64) || defined(_M_ARM64)
+    const auto query = ntQueryInformationProcess();
+    BOOL wow64 = FALSE;
+    if (!query || !IsWow64Process(process, &wow64) || wow64) return {};
+    struct {
+        PVOID reserved1;
+        PVOID pebBaseAddress;
+        PVOID reserved2[2];
+        ULONG_PTR uniqueProcessId;
+        PVOID reserved3;
+    } basic{};
+    if (query(process, 0, &basic, sizeof(basic), nullptr) < 0 || !basic.pebBaseAddress) return {};
+    const auto read = [&](const void* at, void* into, SIZE_T size) {
+        SIZE_T got = 0;
+        return ReadProcessMemory(process, at, into, size, &got) && got == size;
+    };
+    // PEB.ProcessParameters, then RTL_USER_PROCESS_PARAMETERS.Environment and .EnvironmentSize, on 64-bit Windows.
+    PVOID parameters{};
+    PVOID environment{};
+    SIZE_T size = 0;
+    if (!read(static_cast<const std::byte*>(basic.pebBaseAddress) + 0x20, &parameters, sizeof(parameters)) || !parameters ||
+        !read(static_cast<const std::byte*>(parameters) + 0x80, &environment, sizeof(environment)) || !environment ||
+        !read(static_cast<const std::byte*>(parameters) + 0x3F0, &size, sizeof(size))) {
+        return {};
+    }
+    size = std::min<SIZE_T>(size, 256 * 1024) / sizeof(wchar_t) * sizeof(wchar_t);
+    std::wstring block(size / sizeof(wchar_t), L'\0');
+    if (size == 0 || !read(environment, block.data(), size)) return {};
+    for (std::wstring_view rest{block}; !rest.empty();) {
+        const auto end = rest.find(L'\0');
+        const auto variable = rest.substr(0, end);
+        if (variable.empty()) break;
+        if (variable.size() > name.size() && variable[name.size()] == L'=' &&
+            CompareStringOrdinal(variable.data(), static_cast<int>(name.size()), name.data(), static_cast<int>(name.size()), TRUE) == CSTR_EQUAL) {
+            return std::wstring(variable.substr(name.size() + 1));
+        }
+        if (end == std::wstring_view::npos) break;
+        rest.remove_prefix(end + 1);
+    }
+#else
+    (void)process;
+    (void)name;
+#endif
+    return {};
+}
+
+// Claude Code and Codex processes in this logon session. One this app may not open, such as one Codex runs as its
+// sandbox user, is listed as unreadable when its program is an agent CLI, since its transcripts cannot be read either.
+std::vector<AgentProcess> listWindowsAgentProcesses() {
+    std::vector<AgentProcess> processes;
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return processes;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return processes;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        const std::wstring_view exe{entry.szExeFile};
+        const auto is = [&](std::wstring_view name) {
+            return CompareStringOrdinal(exe.data(), static_cast<int>(exe.size()), name.data(), static_cast<int>(name.size()), TRUE) == CSTR_EQUAL;
+        };
+        const bool cli = is(L"claude.exe") || is(L"codex.exe");
+        if (!cli && !is(L"node.exe") && !is(L"bun.exe") && !is(L"deno.exe")) continue;
+        DWORD processSession = 0;
+        if (!ProcessIdToSessionId(entry.th32ProcessID, &processSession) || processSession != session) continue;
+        AgentProcess process{"windows", entry.th32ProcessID, entry.th32ParentProcessID, 0, {}, {}, false};
+        HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, entry.th32ProcessID);
+        const bool memory = handle != nullptr;
+        if (!handle) handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        const auto commandLine = handle ? processCommandLine(handle) : std::nullopt;
+        if (!commandLine) {
+            if (handle) CloseHandle(handle);
+            if (!cli) continue;
+            process.args.push_back(utf8(exe));
+            process.unreadable = true;
+            processes.push_back(std::move(process));
+            continue;
+        }
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(handle, &created, &exited, &kernel, &user)) {
+            process.start = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        }
+        int count = 0;
+        if (LPWSTR* argv = commandLine->empty() ? nullptr : CommandLineToArgvW(commandLine->c_str(), &count)) {
+            for (int i = 0; i < count; ++i) process.args.push_back(utf8(argv[i]));
+            LocalFree(argv);
+        }
+        const auto provider = agentProcessProvider(process.args);
+        if (provider.empty()) {
+            CloseHandle(handle);
+            continue;
+        }
+        if (memory) {
+            const auto dir = processEnvironmentValue(handle, provider == "anthropic" ? L"CLAUDE_CONFIG_DIR" : L"CODEX_HOME");
+            if (!dir.empty() && std::filesystem::path(dir).is_absolute()) process.configDir = dir;
+        }
+        CloseHandle(handle);
+        processes.push_back(std::move(process));
+    }
+    CloseHandle(snapshot);
+    return processes;
+}
+
+// Each WSL distro with a home included in CLI sync, with the Linux HOME of each included home.
+std::vector<LinuxProcessSource> wslProcessSources() {
+    std::vector<LinuxProcessSource> sources;
+    if (!wslTokenSyncEnabled()) return sources;
+    const auto homes = cachedWslHomes();
+    for (const auto& home : *homes) {
+        if (!wslHomeSyncEnabled(home) || home.home.empty()) continue;
+        const auto at = home.home.find(home.distro);
+        if (at == std::wstring::npos) continue;
+        auto name = utf8(home.distro);
+        auto source = std::ranges::find(sources, name, &LinuxProcessSource::name);
+        if (source == sources.end()) {
+            sources.push_back(LinuxProcessSource{name, std::filesystem::path(home.home.substr(0, at + home.distro.size()) + L"\\"), {}});
+            source = std::prev(sources.end());
+        }
+        source->homes.push_back("/home/" + utf8(home.user));
+    }
+    return sources;
+}
+
+struct AgentScanResult {
+    bool scanned{false};
+    TimePoint at{};
+    std::vector<RunningAgentCount> counts;
+};
+
+void App::startAgentScan(bool full) {
+    if (agentScanRunning_.exchange(true)) {
+        if (full) agentFullScanQueued_ = true;
+        return;
+    }
+    full = agentFullScanQueued_.exchange(false) || full;
+    agentScanThread_ = std::jthread([this, homes = sessionLogHomes(), sources = wslProcessSources(), full] {
+        applyWorkerPriorities();
+        const auto now = std::chrono::system_clock::now();
+        auto processes = listWindowsAgentProcesses();
+        for (const auto& source : sources) {
+            auto listed = listLinuxAgentProcesses(linuxProcessCaches_[source.name], source);
+            processes.insert(processes.end(), std::make_move_iterator(listed.begin()), std::make_move_iterator(listed.end()));
+        }
+        std::erase_if(linuxProcessCaches_, [&](const auto& cache) {
+            return std::ranges::find(sources, cache.first, &LinuxProcessSource::name) == sources.end();
+        });
+        recordAgentProcesses(agentScanState_, processes, now);
+        auto* result = new AgentScanResult;
+        result->scanned = scanAgentFiles(agentScanState_, homes, now, full);
+        result->at = now;
+        if (result->scanned) result->counts = runningAgentCounts(agentScanState_, now);
+        if (!PostMessageW(trayWindow_, kAgentScanMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        agentScanRunning_ = false;
+    });
+}
+
+// Claude agents go on the saved login for their organization. Every other running agent, and a Claude agent whose
+// organization matches no saved login, is on the selected account, because the CLIs run on the selected login.
+int App::runningAgentsFor(const Provider& provider, DWORD slot) const {
+    const auto id = utf8(provider.definition.id);
+    const bool selected = slot == activeAccount(provider.definition.id);
+    std::vector<std::string> organizations;
+    for (const auto& count : runningAgents_) {
+        if (count.providerId == id && count.accountId != kLocalSessionAccount) organizations.push_back(count.accountId);
+    }
+    const auto matches = id == "anthropic" ? matchOrganizationsToSlots(claudeLinks_, claudeSlots_, organizations)
+                                           : std::vector<OrganizationSlotMatch>{};
+    int total = 0;
+    for (const auto& count : runningAgents_) {
+        if (count.providerId != id) continue;
+        const auto match = std::ranges::find(matches, count.accountId, &OrganizationSlotMatch::organizationId);
+        const bool mine = match != matches.end() ? match->slotId == std::to_string(slot) : selected;
+        if (mine) total += count.count;
+    }
+    return total;
+}
+
+void App::startSessionLogScan() {
+    if (sessionScanRunning_.exchange(true)) return;
+    auto homes = sessionLogHomes();
     std::vector<SavedAccountSlot> claudeSlots;
     std::vector<OrganizationAccountLink> savedLinks;
     for (const DWORD slot : listAccountSlots(L"anthropic")) {
@@ -4576,6 +5003,7 @@ void App::startSessionLogScan() {
 // Returns false when no refresh is or will be in flight, so the caller must keep the poll timer armed itself.
 bool App::refresh(bool queueIfBusy, bool scheduled) {
     startSessionLogScan();
+    startAgentScan(true);
     if (signInInProgress_) return false;
     if (refreshing_.exchange(true)) {
         // A reconnect during an in-flight refresh would otherwise keep the old rejected-credential result on screen.
@@ -4601,23 +5029,10 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
         return false;
     }
     lastRefreshTick_ = nowTick;
-    // An account the provider rate limited keeps its last values until the Retry-After time passes.
     const auto nowTime = std::chrono::system_clock::now();
-    for (auto& provider : providers_) {
-        if (!provider.polling || !provider.connected) continue;
-        if (!providerRateLimited(provider.snapshot, nowTime)) {
-            for (auto& metric : provider.snapshot.metrics) {
-                if (metricFetchable(provider.definition.id, metric.kind)) metric.state = MetricState::Refreshing;
-            }
-        }
-        for (auto& account : provider.monitorAccounts) {
-            if (providerRateLimited(account.snapshot, nowTime)) continue;
-            for (auto& metric : account.snapshot.metrics) {
-                if (metricFetchable(provider.definition.id, metric.kind)) metric.state = MetricState::Refreshing;
-            }
-        }
-    }
-    updateAll();
+    // Refresh now (the only caller that queues) reads every account; other triggers leave idle accounts alone.
+    const bool manual = queueIfBusy;
+    const auto pollInterval = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds{pollIntervalMs()});
 
     std::vector<RefreshResult> requests;
     for (std::size_t index = 0; index < providers_.size(); ++index) {
@@ -4630,8 +5045,18 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
         const DWORD barFull = readDword((prefix + L".CreditBarFullCents").c_str(), 10000);
         for (auto& account : provider.monitorAccounts) {
             const bool isActive = account.slot == active;
-            // The selected account's credential and CLI files are still looked after while its usage is rate limited.
-            bool usageLimited = providerRateLimited(account.snapshot, nowTime);
+            // An account the provider rate limited keeps its last values until the Retry-After time passes. One that
+            // is recovering from 429s, or idle, keeps them until its next read is due.
+            const bool rateLimited = providerRateLimited(account.snapshot, nowTime);
+            const bool due = accountUsageReadDue(account.snapshot, isActive, manual, account.lastUsageRead, nowTime, pollInterval);
+            // The selected account's credential and CLI files are still looked after while its usage read waits.
+            bool usageLimited = rateLimited || !due;
+            if (usageLimited) {
+                const char* reason = rateLimited ? "429 cooldown"
+                    : account.lastUsageRead && nowTime - *account.lastUsageRead < rateLimitRecoverySpacing(account.snapshot.rateLimitStreak)
+                        ? "429 recovery spacing" : "idle";
+                appendPollLog(std::format("hold {} account {}: {}", utf8(provider.definition.id), account.slot, reason));
+            }
             if (usageLimited && !isActive) continue;
             const std::string storedLogin = usageLimited ? storedTokenChain(provider.definition.id).current : std::string{};
             AuthMaterial auth = isActive ? loadAuth(provider.definition.id) : loadStoredAuth(accountKey(provider.definition.id, account.slot));
@@ -4655,6 +5080,7 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
                 for (auto& metric : account.snapshot.metrics) {
                     if (metricFetchable(provider.definition.id, metric.kind)) metric.state = MetricState::Refreshing;
                 }
+                account.lastUsageRead = nowTime;
             }
             if (isActive) provider.snapshot = account.snapshot;
             requests.push_back({index, account.slot, isActive,
@@ -4663,6 +5089,7 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
             requests.back().usageRateLimited = usageLimited;
         }
     }
+    updateAll();
     refreshThread_ = std::jthread([this, requests = std::move(requests)]() mutable {
         applyWorkerPriorities();
         const auto now = std::chrono::system_clock::now();
@@ -4691,15 +5118,20 @@ bool App::refresh(bool queueIfBusy, bool scheduled) {
     return true;
 }
 
-ULONGLONG pollIntervalMs() {
-    return static_cast<ULONGLONG>(std::clamp<DWORD>(readDword(L"PollingMinutes", 5), 1, 1440)) * 60000ULL;
-}
-
 // The poll timer is one-shot. Every path that kills it must re-arm it, or polling silently stops for good.
-// It always fires at the base interval; failing providers back off individually (see refresh()).
+// It fires when the next enabled provider is due, at most one base interval and at least a minute away; failing
+// providers back off individually (see refresh()).
 void App::armPollTimer() {
-    const ULONGLONG jitter = GetTickCount64() % 5001ULL;
-    SetTimer(trayWindow_, kPollTimer, static_cast<UINT>(std::min<ULONGLONG>(pollIntervalMs() + jitter, 0xFFFFFFFEULL)), nullptr);
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG interval = pollIntervalMs();
+    ULONGLONG delay = interval;
+    for (const auto& provider : providers_) {
+        if (!provider.snapshot.enabled) continue;
+        delay = std::min(delay, provider.nextPollTick > now ? provider.nextPollTick - now : 0ULL);
+    }
+    delay = std::clamp(delay, std::min(kUnreachableRetryMs, interval), interval);
+    const ULONGLONG jitter = now % 5001ULL;
+    SetTimer(trayWindow_, kPollTimer, static_cast<UINT>(std::min<ULONGLONG>(delay + jitter, 0xFFFFFFFEULL)), nullptr);
 }
 
 void App::reloadCliConnections() {
@@ -5368,6 +5800,7 @@ void App::showTrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IdTrayShow, IsWindowVisible(floatingWindow_) ? L"Hide Monitor" : L"Show Monitor");
     AppendMenuW(menu, MF_STRING, IdTrayActivity, IsWindowVisible(activityWindow_) ? L"Hide Activity" : L"Show Activity");
+    AppendMenuW(menu, MF_STRING, IdTrayAgents, IsWindowVisible(agentsWindow_) ? L"Hide Agents" : L"Show Agents");
     AppendMenuW(menu, MF_STRING, IdTrayRefresh, L"Refresh now");
     AppendMenuW(menu, MF_STRING, IdTrayOptions, L"Options...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -5826,6 +6259,443 @@ LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+std::wstring localClock(TimePoint at) {
+    try {
+        const std::chrono::zoned_time local{std::chrono::current_zone(), std::chrono::floor<std::chrono::minutes>(at)};
+        return std::format(L"{:%H:%M}", local.get_local_time());
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+double distanceToSegment(double px, double py, const AgentsPoint& a, const AgentsPoint& b) {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double length = dx * dx + dy * dy;
+    const double t = length > 0.0 ? std::clamp(((px - a.x) * dx + (py - a.y) * dy) / length, 0.0, 1.0) : 0.0;
+    return std::hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+}
+
+void App::recordAgentHistory(TimePoint at) {
+    std::map<std::string, int> counts;
+    for (const auto& provider : providers_) {
+        for (const auto& row : monitorRowsFor(provider)) {
+            if (const int agents = runningAgentsFor(provider, row.slot); agents > 0) {
+                counts[utf8(provider.definition.id) + "/" + std::to_string(row.slot)] += agents;
+            }
+        }
+    }
+    const bool started = agentHistory_.record(at, std::move(counts));
+    agentHistory_.prune(std::chrono::system_clock::now());
+    if (started || std::chrono::system_clock::now() - agentHistorySavedAt_ >= kAgentHistorySaveInterval) saveAgentHistory();
+    if (agentsWindow_ && IsWindowVisible(agentsWindow_)) {
+        destroyAgentsBitmap();
+        InvalidateRect(agentsWindow_, nullptr, FALSE);
+    }
+}
+
+void App::saveAgentHistory() {
+    writeString(L"AgentHistory", wide(serializeAgentHistory(agentHistory_)));
+    agentHistorySavedAt_ = std::chrono::system_clock::now();
+}
+
+AgentsLayout App::layoutAgents() const {
+    AgentsLayout layout;
+    layout.to = std::chrono::system_clock::now();
+    layout.from = layout.to - kAgentHistorySpan;
+    const auto keys = agentHistory_.accounts(layout.from);
+    std::vector<std::pair<std::string, std::vector<std::vector<AgentStep>>>> series;
+    series.emplace_back(std::string{}, agentHistory_.runs({}, layout.from, layout.to));
+    for (const auto& key : keys) series.emplace_back(key, agentHistory_.runs(key, layout.from, layout.to));
+    for (const auto& [key, runs] : series) {
+        for (const auto& run : runs) {
+            for (const auto& step : run) layout.maxCount = std::max(layout.maxCount, step.count);
+        }
+    }
+    const auto& segments = agentHistory_.segments();
+    if (!segments.empty() && layout.to - segments.back().end <= kAgentHistoryGap) {
+        int total = 0;
+        for (const auto& [key, count] : segments.back().counts) total += count;
+        layout.current = total;
+    }
+    const double left = kAgentsPlot.left;
+    const double width = kAgentsPlot.right - kAgentsPlot.left;
+    const double bottom = kAgentsPlot.bottom;
+    const double height = kAgentsPlot.bottom - kAgentsPlot.top;
+    const double span = std::chrono::duration<double>(layout.to - layout.from).count();
+    const auto xOf = [&](TimePoint at) { return left + width * std::chrono::duration<double>(at - layout.from).count() / span; };
+    const auto yOf = [&](int count) { return bottom - height * count / layout.maxCount; };
+    for (std::size_t index = 0; index < series.size(); ++index) {
+        const auto& [key, runs] = series[index];
+        AgentsLine line;
+        line.key = key;
+        line.total = key.empty();
+        line.color = line.total ? kAgentTotalLine : kAgentAccountLines[(index - 1) % std::size(kAgentAccountLines)];
+        if (line.total) {
+            line.label = L"Total";
+        } else {
+            const auto slash = key.find('/');
+            const auto providerId = wide(key.substr(0, slash));
+            const DWORD slot = static_cast<DWORD>(std::stoul(key.substr(slash + 1)));
+            const auto found = std::ranges::find(providers_, providerId, [](const Provider& provider) { return provider.definition.id; });
+            line.label = (found == providers_.end() ? providerId : found->definition.name) + L" — " + accountLabel(providerId, slot);
+        }
+        for (const auto& run : runs) {
+            std::vector<AgentsPoint> points;
+            points.push_back({xOf(run.front().at), yOf(run.front().count), run.front().count});
+            for (std::size_t i = 1; i < run.size(); ++i) {
+                const int held = run[i - 1].count;
+                points.push_back({xOf(run[i].at), yOf(held), held});
+                if (i + 1 < run.size() && run[i].count != held) points.push_back({xOf(run[i].at), yOf(run[i].count), run[i].count});
+            }
+            line.polylines.push_back(std::move(points));
+        }
+        layout.lines.push_back(std::move(line));
+    }
+    return layout;
+}
+
+void App::destroyAgentsBitmap() {
+    if (!agentsBitmap_) return;
+    DeleteObject(agentsBitmap_);
+    agentsBitmap_ = nullptr;
+    agentsBmpW_ = 0;
+    agentsBmpH_ = 0;
+}
+
+void App::syncAgentsWindowSize(int width) {
+    if (!agentsWindow_) return;
+    width = std::max(width, kAgentsMinWindowWidth);
+    const int height = std::max(1, width * kAgentsLogicalHeight / kAgentsLogicalWidth);
+    SetWindowPos(agentsWindow_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const int corner = std::max(4, kMonitorCorner * width / kAgentsLogicalWidth);
+    SetWindowRgn(agentsWindow_, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
+}
+
+void App::renderAgentsBitmap() {
+    destroyAgentsBitmap();
+    const AgentsLayout layout = layoutAgents();
+    RECT client{};
+    GetClientRect(agentsWindow_, &client);
+    const int scale = std::max(2, (std::max(1, static_cast<int>(client.right)) + kAgentsLogicalWidth - 1) / kAgentsLogicalWidth);
+    const int bmpW = kAgentsLogicalWidth * scale;
+    const int bmpH = kAgentsLogicalHeight * scale;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = bmpW;
+    info.bmiHeader.biHeight = -bmpH;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC windowDc = GetDC(agentsWindow_);
+    void* bits = nullptr;
+    agentsBitmap_ = CreateDIBSection(windowDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC mem = CreateCompatibleDC(windowDc);
+    const auto oldBmp = SelectObject(mem, agentsBitmap_);
+    HFONT titleFont = CreateFontW(-15 * scale, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT labelFont = CreateFontW(-11 * scale, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    const auto scaled = [scale](RECT rect) {
+        return RECT{rect.left * scale, rect.top * scale, rect.right * scale, rect.bottom * scale};
+    };
+    RECT full{0, 0, bmpW, bmpH};
+    HBRUSH background = CreateSolidBrush(kActivityBackground);
+    FillRect(mem, &full, background);
+    DeleteObject(background);
+    SetBkMode(mem, TRANSPARENT);
+
+    const auto oldFont = SelectObject(mem, titleFont);
+    SetTextColor(mem, kActivityText);
+    RECT title = scaled({16, 12, kAgentsLogicalWidth - 16, 34});
+    DrawTextW(mem, L"Running agents — last 24 hours", -1, &title, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    if (layout.current) {
+        const auto now = std::format(L"{} now", *layout.current);
+        DrawTextW(mem, now.c_str(), -1, &title, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+
+    SelectObject(mem, labelFont);
+    SetTextColor(mem, kActivityMuted);
+    const COLORREF grid = lerpColor(kActivityBackground, kActivityMuted, 0.22);
+    HPEN gridPen = CreatePen(PS_SOLID, 1, grid);
+    const auto oldPen = SelectObject(mem, gridPen);
+    std::vector<int> ticks{0, layout.maxCount};
+    if (layout.maxCount >= 2) ticks.insert(ticks.begin() + 1, (layout.maxCount + 1) / 2);
+    for (const int tick : ticks) {
+        const int y = kAgentsPlot.bottom - (kAgentsPlot.bottom - kAgentsPlot.top) * tick / layout.maxCount;
+        MoveToEx(mem, kAgentsPlot.left * scale, y * scale, nullptr);
+        LineTo(mem, kAgentsPlot.right * scale, y * scale);
+        RECT label = scaled({0, y - 8, kAgentsPlot.left - 8, y + 8});
+        const auto text = std::to_wstring(tick);
+        DrawTextW(mem, text.c_str(), -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+    for (int hours = 0; hours <= 24; hours += 6) {
+        const int x = kAgentsPlot.left + (kAgentsPlot.right - kAgentsPlot.left) * hours / 24;
+        MoveToEx(mem, x * scale, kAgentsPlot.top * scale, nullptr);
+        LineTo(mem, x * scale, kAgentsPlot.bottom * scale);
+        const auto text = hours == 24 ? std::wstring(L"now") : localClock(layout.from + std::chrono::hours{hours});
+        RECT label = scaled({x - 40, kAgentsPlot.bottom + 6, x + 40, kAgentsPlot.bottom + 22});
+        const UINT align = hours == 0 ? DT_LEFT : hours == 24 ? DT_RIGHT : DT_CENTER;
+        if (hours == 0) label.left = x * scale;
+        if (hours == 24) label.right = x * scale;
+        DrawTextW(mem, text.c_str(), -1, &label, align | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+    SelectObject(mem, oldPen);
+    DeleteObject(gridPen);
+
+    const bool anyLine = std::ranges::any_of(layout.lines, [](const AgentsLine& line) { return !line.polylines.empty(); });
+    if (!anyLine) {
+        SetTextColor(mem, kActivityMuted);
+        RECT empty = scaled(kAgentsPlot);
+        DrawTextW(mem, L"No agent scans recorded yet. The graph fills in as agents are checked each minute.", -1, &empty,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+    // The total goes underneath, so an account carrying every agent still shows its own color on top.
+    for (const auto& line : layout.lines) {
+        const bool hovered = std::ranges::find(agentsHover_, line.key) != agentsHover_.end();
+        const bool dimmed = !agentsHover_.empty() && !hovered;
+        COLORREF color = dimmed ? lerpColor(line.color, kActivityBackground, 0.65) : line.color;
+        // Logical widths: 2.5 for the total, 1.5 for an account, one more for a hovered line.
+        const int width = (line.total ? 5 * scale : 3 * scale) / 2 + (hovered ? scale : 0);
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, width), color);
+        const auto previous = SelectObject(mem, pen);
+        for (const auto& polyline : line.polylines) {
+            std::vector<POINT> points;
+            points.reserve(polyline.size());
+            for (const auto& point : polyline) {
+                points.push_back({static_cast<LONG>(std::lround(point.x * scale)), static_cast<LONG>(std::lround(point.y * scale))});
+            }
+            if (points.size() >= 2) Polyline(mem, points.data(), static_cast<int>(points.size()));
+        }
+        SelectObject(mem, previous);
+        DeleteObject(pen);
+    }
+
+    SelectObject(mem, oldFont);
+    DeleteObject(titleFont);
+    DeleteObject(labelFont);
+    SelectObject(mem, oldBmp);
+    DeleteDC(mem);
+    ReleaseDC(agentsWindow_, windowDc);
+    agentsBmpW_ = bmpW;
+    agentsBmpH_ = bmpH;
+}
+
+void App::paintAgents() {
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(agentsWindow_, &paint);
+    RECT client{};
+    GetClientRect(agentsWindow_, &client);
+    if (!agentsBitmap_) renderAgentsBitmap();
+    if (agentsBitmap_ && client.right > 0 && client.bottom > 0) {
+        HDC mem = CreateCompatibleDC(dc);
+        const auto oldBmp = SelectObject(mem, agentsBitmap_);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, agentsBmpW_, agentsBmpH_, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteDC(mem);
+    }
+    EndPaint(agentsWindow_, &paint);
+}
+
+void App::toggleAgents() {
+    if (!agentsWindow_) return;
+    if (IsWindowVisible(agentsWindow_)) {
+        ShowWindow(agentsWindow_, SW_HIDE);
+        SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
+        writeDword(L"AgentsVisible", 0);
+        return;
+    }
+    RECT rect{};
+    GetWindowRect(agentsWindow_, &rect);
+    if (!MonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) SetWindowPos(agentsWindow_, nullptr, 60, 200, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    destroyAgentsBitmap();
+    ShowWindow(agentsWindow_, SW_SHOW);
+    SetForegroundWindow(agentsWindow_);
+    writeDword(L"AgentsVisible", 1);
+    InvalidateRect(agentsWindow_, nullptr, FALSE);
+}
+
+// Names every line within reach of the pointer, with its count there, in a tooltip that follows the pointer.
+void App::updateAgentsHover(POINT client) {
+    RECT bounds{};
+    GetClientRect(agentsWindow_, &bounds);
+    const double toLogical = static_cast<double>(kAgentsLogicalWidth) / std::max(1, static_cast<int>(bounds.right));
+    const double x = client.x * toLogical;
+    const double y = client.y * toLogical;
+    const AgentsLayout layout = layoutAgents();
+    std::vector<std::string> hover;
+    std::wstring text;
+    for (const auto& line : layout.lines) {
+        double best = kAgentLineHit;
+        std::optional<int> count;
+        for (const auto& polyline : line.polylines) {
+            for (std::size_t i = 1; i < polyline.size(); ++i) {
+                const double distance = distanceToSegment(x, y, polyline[i - 1], polyline[i]);
+                if (distance <= best) {
+                    best = distance;
+                    count = polyline[i].count;
+                }
+            }
+        }
+        if (!count) continue;
+        hover.push_back(line.key);
+        if (!text.empty()) text += L"\r\n";
+        text += std::format(L"{}: {} agent{}", line.label, *count, *count == 1 ? L"" : L"s");
+    }
+    if (!text.empty()) {
+        const double fraction = std::clamp((x - kAgentsPlot.left) / (kAgentsPlot.right - kAgentsPlot.left), 0.0, 1.0);
+        const auto at = layout.from + std::chrono::duration_cast<TimePoint::duration>(
+            std::chrono::duration<double>(fraction * std::chrono::duration<double>(kAgentHistorySpan).count()));
+        text = localClock(at) + L"\r\n" + text;
+    }
+    if (hover != agentsHover_) {
+        agentsHover_ = std::move(hover);
+        destroyAgentsBitmap();
+        InvalidateRect(agentsWindow_, nullptr, FALSE);
+    }
+    if (text.empty()) {
+        SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
+        agentsTooltipText_.clear();
+        return;
+    }
+    TOOLINFOW info{sizeof(info)};
+    info.hwnd = agentsWindow_;
+    info.uId = 1;
+    if (text != agentsTooltipText_) {
+        agentsTooltipText_ = std::move(text);
+        info.lpszText = agentsTooltipText_.data();
+        SendMessageW(agentsTooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
+    }
+    POINT screen = client;
+    ClientToScreen(agentsWindow_, &screen);
+    SendMessageW(agentsTooltip_, TTM_TRACKPOSITION, 0, MAKELPARAM(screen.x + 14, screen.y + 18));
+    SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&info));
+}
+
+LRESULT App::onAgents(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    const auto resizeEdgeAt = [hwnd](POINT point) {
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        return point.x >= bounds.right - kMonitorResizeEdge || point.y >= bounds.bottom - kMonitorResizeEdge;
+    };
+    switch (message) {
+    case WM_CREATE: {
+        agentsTooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, instance_, nullptr);
+        TOOLINFOW info{sizeof(info)};
+        info.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        info.hwnd = hwnd;
+        info.uId = 1;
+        info.lpszText = const_cast<wchar_t*>(L"");
+        SendMessageW(agentsTooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+        SendMessageW(agentsTooltip_, TTM_SETMAXTIPWIDTH, 0, 420);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            ScreenToClient(hwnd, &cursor);
+            if (resizeEdgeAt(cursor)) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        GetCursorPos(&agentsDragStart_);
+        RECT rect{};
+        GetWindowRect(hwnd, &rect);
+        agentsResizing_ = resizeEdgeAt(point);
+        agentsDragging_ = !agentsResizing_;
+        agentsResizeStartWidth_ = static_cast<int>(rect.right - rect.left);
+        agentsWindowStart_ = {rect.left, rect.top};
+        SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
+        SetCapture(hwnd);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        const int dx = static_cast<int>(cursor.x - agentsDragStart_.x);
+        const int dy = static_cast<int>(cursor.y - agentsDragStart_.y);
+        const bool pastSlop = std::abs(dx) > kMonitorClickSlop || std::abs(dy) > kMonitorClickSlop;
+        if (agentsResizing_ && (wParam & MK_LBUTTON) && pastSlop) {
+            const int byHeight = dy * kAgentsLogicalWidth / kAgentsLogicalHeight;
+            syncAgentsWindowSize(agentsResizeStartWidth_ + (std::abs(dx) >= std::abs(byHeight) ? dx : byHeight));
+            return 0;
+        }
+        if (agentsDragging_ && (wParam & MK_LBUTTON) && pastSlop) {
+            SetWindowPos(hwnd, nullptr, agentsWindowStart_.x + dx, agentsWindowStart_.y + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        if (wParam & MK_LBUTTON) return 0;
+        updateAgentsHover({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        if (!agentsTracking_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            agentsTracking_ = TrackMouseEvent(&track) != FALSE;
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        agentsTracking_ = false;
+        SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
+        agentsTooltipText_.clear();
+        if (!agentsHover_.empty()) {
+            agentsHover_.clear();
+            destroyAgentsBitmap();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        const bool wasResizing = agentsResizing_;
+        agentsDragging_ = false;
+        agentsResizing_ = false;
+        ReleaseCapture();
+        RECT rect{};
+        GetWindowRect(hwnd, &rect);
+        writeDword(L"AgentsX", static_cast<DWORD>(rect.left));
+        writeDword(L"AgentsY", static_cast<DWORD>(rect.top));
+        writeDword(L"AgentsWidth", static_cast<DWORD>(rect.right - rect.left));
+        if (wasResizing) {
+            destroyAgentsBitmap();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        agentsDragging_ = false;
+        agentsResizing_ = false;
+        return 0;
+    case WM_RBUTTONUP:
+        showTrayMenu();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            toggleAgents();
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (IsWindowVisible(hwnd)) toggleAgents();
+        return 0;
+    case WM_SIZE:
+        destroyAgentsBitmap();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_PAINT:
+        paintAgents();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
 short* App::beginSound(int sampleRate, int samples) {
     const DWORD dataBytes = static_cast<DWORD>(samples) * sizeof(short);
     // SND_ASYNC keeps reading this buffer, so stop any sound still playing from it before it is replaced.
@@ -6158,6 +7028,10 @@ LRESULT App::onOptions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 SetWindowPos(activityWindow_, top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            if (agentsWindow_) {
+                SetWindowPos(agentsWindow_, top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             return 0;
         }
         case IdLaunchAtLogin: {
@@ -6307,9 +7181,26 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         updateAll();
         return 0;
     }
+    case kAgentScanMessage: {
+        std::unique_ptr<AgentScanResult> completed(reinterpret_cast<AgentScanResult*>(lParam));
+        auto counts = completed->scanned ? std::move(completed->counts) : std::vector<RunningAgentCount>{};
+        const auto same = [](const RunningAgentCount& left, const RunningAgentCount& right) {
+            return left.providerId == right.providerId && left.accountId == right.accountId && left.count == right.count;
+        };
+        if (!std::ranges::equal(counts, runningAgents_, same)) {
+            runningAgents_ = std::move(counts);
+            destroyMonitorBitmap();
+            syncFloatingWindowSize();
+            InvalidateRect(floatingWindow_, nullptr, FALSE);
+        }
+        if (completed->scanned) recordAgentHistory(completed->at);
+        return 0;
+    }
     case kSessionLogMessage: {
         std::unique_ptr<SessionScanResult> completed(reinterpret_cast<SessionScanResult*>(lParam));
         if (!completed->scanned) return 0;
+        claudeLinks_ = completed->claudeLinks;
+        claudeSlots_ = completed->claudeSlots;
         bool historyChanged = false;
         std::vector<LocalSessionImport> others;
         for (const auto& import : completed->imports) {
@@ -6421,16 +7312,40 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             destroyActivityBitmap();
             if (activityWindow_) InvalidateRect(activityWindow_, nullptr, FALSE);
         }
+        for (const auto& result : *completed) {
+            if (result.index >= providers_.size()) continue;
+            const auto shown = std::ranges::find_if(result.snapshot.metrics, [](const Metric& metric) {
+                return metric.state != MetricState::Unsupported && metric.state != MetricState::Unavailable;
+            });
+            std::string outcome = "no data";
+            if (std::ranges::any_of(result.snapshot.metrics, [](const Metric& metric) { return metric.state == MetricState::Current; })) {
+                outcome = "Current";
+            } else if (shown != result.snapshot.metrics.end()) {
+                outcome = metricStateName(shown->state);
+                if (!shown->diagnostic.empty()) outcome += ": " + shown->diagnostic;
+            }
+            appendPollLog(std::format("done {} account {}{}{}: {}", utf8(providers_[result.index].definition.id), result.slot,
+                                      result.active ? " (selected)" : "", result.usageRateLimited ? " (usage not read)" : "", outcome));
+        }
         for (auto& provider : providers_) {
             if (!std::exchange(provider.polling, false)) continue;
             // A rate-limited account already waits for its own Retry-After; it must not hold back the other accounts.
             const bool failed = provider.connected && providerPollFailed(provider.snapshot)
                 && !providerRateLimited(provider.snapshot, std::chrono::system_clock::now());
-            provider.failureStreak = failed ? std::min(provider.failureStreak + 1, 5U) : 0U;
+            if (failed && provider.snapshot.lastReadUnreachable) {
+                // The request never reached the provider (offline, DNS, no free local ports), so it cannot count
+                // against a rate limit: retry once soon, then keep the normal cadence without backing off.
+                const ULONGLONG delay = provider.unreachableRetried ? pollIntervalMs() : std::min(kUnreachableRetryMs, pollIntervalMs());
+                provider.unreachableRetried = true;
+                provider.nextPollTick = lastRefreshTick_ + delay;
+                continue;
+            }
+            provider.unreachableRetried = false;
+            provider.failureStreak = failed ? std::min(provider.failureStreak + 1, kMaxFailureStreak) : 0U;
             provider.nextPollTick = lastRefreshTick_ + (pollIntervalMs() << provider.failureStreak);
         }
         refreshing_ = false;
-        if (refreshQueued_) { refreshQueued_ = false; if (!refresh()) armPollTimer(); return 0; }
+        if (refreshQueued_) { refreshQueued_ = false; if (!refresh(true)) armPollTimer(); return 0; }
         if (rotateAccounts()) { if (!refresh()) armPollTimer(); return 0; }
         for (std::size_t index = 0; index < providers_.size(); ++index) {
             if (index < autoReauthTried_.size()
@@ -6462,6 +7377,7 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         switch (LOWORD(wParam)) {
         case IdTrayShow: toggleMonitor(); break;
         case IdTrayActivity: toggleActivity(); break;
+        case IdTrayAgents: toggleAgents(); break;
         case IdTrayRefresh: refresh(true); break;
         case IdTrayOptions: showOptions(); break;
         case IdTrayQuit:
@@ -6480,9 +7396,21 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             tickRowFlashes();
         } else if (wParam == kTrayRetryTimer) {
             updateTrayIcon();
+        } else if (wParam == kAgentScanTimer) {
+            startAgentScan(false);
         }
         return 0;
     case WM_DESTROY: {
+        // The worker threads are joined after the message loop ends, which can take as long as a network read. No
+        // window may outlive the loop, or it sits on screen unresponsive until they finish.
+        if (floatingWindow_) {
+            DestroyWindow(floatingWindow_);
+            floatingWindow_ = nullptr;
+        }
+        if (optionsWindow_) {
+            DestroyWindow(optionsWindow_);
+            optionsWindow_ = nullptr;
+        }
         NOTIFYICONDATAW data{sizeof(data)}; data.hWnd = hwnd; data.uID = 1;
         Shell_NotifyIconW(NIM_DELETE, &data);
         if (networkNotification_) CancelMibChangeNotify2(networkNotification_);
@@ -6491,6 +7419,12 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         if (activityWindow_) {
             DestroyWindow(activityWindow_);
             activityWindow_ = nullptr;
+        }
+        saveAgentHistory();
+        destroyAgentsBitmap();
+        if (agentsWindow_) {
+            DestroyWindow(agentsWindow_);
+            agentsWindow_ = nullptr;
         }
         if (font_) DeleteObject(font_);
         if (darkBrush_) DeleteObject(darkBrush_);

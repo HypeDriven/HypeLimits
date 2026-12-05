@@ -458,8 +458,16 @@ std::string claudeSessionId(std::string_view path) {
     const auto at = path.find(marker);
     if (at == std::string_view::npos) {
         constexpr std::string_view prefix = ".claude/projects/";
-        if (!path.starts_with(prefix)) return {};
-        path.remove_prefix(prefix.size());
+        // A CLAUDE_CONFIG_DIR folder keeps the same projects layout under another name. Project folder names hold
+        // no slashes, so the last "/projects/" is the config folder's.
+        constexpr std::string_view projects = "/projects/";
+        if (path.starts_with(prefix)) {
+            path.remove_prefix(prefix.size());
+        } else if (const auto last = path.rfind(projects); last != std::string_view::npos) {
+            path.remove_prefix(last + projects.size());
+        } else {
+            return {};
+        }
     } else {
         path.remove_prefix(at + marker.size());
     }
@@ -897,6 +905,19 @@ std::optional<std::vector<DailyTokens>> parseCodexDailyTokens(std::string_view j
         ++index;
     }
     return days;
+}
+
+std::string claudeTranscriptSession(std::string_view path) {
+    return claudeSessionId(path);
+}
+
+std::string claudeTranscriptOrganization(std::string_view line) {
+    return claudeOrganizationInLine(line);
+}
+
+std::string claudeCredentialOrganization(std::string_view line) {
+    if (!jsonFieldEquals(line, "type", "credential_org")) return {};
+    return claudeOrganizationInLine(line);
 }
 
 std::vector<DailyTokens> parseSessionLogTokens(std::string_view jsonl) {

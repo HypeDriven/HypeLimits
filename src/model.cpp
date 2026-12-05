@@ -281,12 +281,40 @@ void noteRateLimited(ProviderSnapshot& provider, std::optional<std::chrono::seco
 void settleRateLimit(ProviderSnapshot& provider, bool gotData, TimePoint now) {
     if (gotData) {
         provider.rateLimitedUntil.reset();
-        provider.rateLimitStreak = 0;
+        if (provider.rateLimitStreak > 0) --provider.rateLimitStreak;
     } else if (provider.pendingRetryAfter) {
         provider.rateLimitedUntil = rateLimitDeadline(now, provider.pendingRetryAfter, provider.rateLimitStreak);
         ++provider.rateLimitStreak;
     }
     provider.pendingRetryAfter.reset();
+}
+
+std::chrono::seconds rateLimitRecoverySpacing(unsigned int streak) {
+    if (streak == 0) return std::chrono::seconds{0};
+    return rateLimitDelay(std::nullopt, streak - 1);
+}
+
+std::chrono::seconds idleAccountInterval(std::chrono::seconds pollInterval) {
+    return std::max<std::chrono::seconds>(kIdleAccountInterval, pollInterval);
+}
+
+bool accountUsageReadDue(const ProviderSnapshot& account, bool selected, bool manual, std::optional<TimePoint> lastRead,
+                         TimePoint now, std::chrono::seconds pollInterval) {
+    if (manual || !lastRead) return true;
+    const auto elapsed = now - *lastRead;
+    if (elapsed < rateLimitRecoverySpacing(account.rateLimitStreak)) return false;
+    if (selected) return true;
+    const bool current = std::ranges::any_of(account.metrics, [](const Metric& metric) { return metric.state == MetricState::Current; });
+    const bool unsettled = std::ranges::any_of(account.metrics, [](const Metric& metric) {
+        return metric.state == MetricState::Stale || metric.state == MetricState::Error
+            || metric.state == MetricState::Refreshing || metric.state == MetricState::AuthenticationRequired;
+    });
+    if (!current || unsettled) return true;
+    const auto idle = idleAccountInterval(pollInterval);
+    const bool drawingDown = std::ranges::any_of(account.metrics, [&](const Metric& metric) {
+        return metric.lastDrawdownAt && now - *metric.lastDrawdownAt < idle;
+    });
+    return drawingDown || elapsed >= idle;
 }
 
 void markLocalDrawdown(ProviderSnapshot& provider, TimePoint now) {

@@ -192,6 +192,16 @@ struct OrganizationSlotMatch {
 // token record add nothing.
 [[nodiscard]] std::vector<DailyTokens> parseSessionLogTokens(std::string_view jsonl);
 
+// The Claude session id in a transcript path: the first UUID component under .claude/projects/. Empty when none.
+[[nodiscard]] std::string claudeTranscriptSession(std::string_view path);
+
+// The organization id one Claude transcript line names in a session-owner or credential_org record, or empty.
+[[nodiscard]] std::string claudeTranscriptOrganization(std::string_view line);
+
+// The organization of the credential a Claude transcript line says the session now uses, or empty. A resumed session
+// keeps naming its first owner in session-owner records, so this is the line that says who it runs on.
+[[nodiscard]] std::string claudeCredentialOrganization(std::string_view line);
+
 // Rereads changed logs under a home directory. A missing or unreadable home
 // leaves the cache alone. A log that is no longer on disk keeps its saved totals.
 SessionLogScan refreshSessionLogCache(SessionLogCache& cache, const std::filesystem::path& home);

@@ -81,6 +81,9 @@ struct ProviderSnapshot {
     unsigned int rateLimitStreak{0};
     // A 429 seen during the current read. settleRateLimit turns it into a limit once every endpoint has answered.
     std::optional<std::chrono::seconds> pendingRetryAfter;
+    // The last usage read got no HTTP answer at all (offline, DNS, timeout, no free local ports). The request never
+    // reached the provider, so it is not a reason to back off.
+    bool lastReadUnreachable{false};
 };
 
 struct AggregateStatus {
@@ -126,7 +129,19 @@ inline constexpr std::chrono::seconds kUsageActivityFade{60 * 60};
 [[nodiscard]] std::chrono::seconds rateLimitDelay(std::optional<std::chrono::seconds> retryAfter, unsigned int streak);
 void noteRateLimited(ProviderSnapshot& provider, std::optional<std::chrono::seconds> retryAfter);
 // Ends one usage read. Any data clears the limit, so a 429 from one of several endpoints does not stop the others.
+// Data lowers the 429 streak by one instead of clearing it, so polling eases back to the normal rate.
 void settleRateLimit(ProviderSnapshot& provider, bool gotData, TimePoint now);
+// Minimum gap between usage reads while an account recovers from 429s: none at streak 0, else the cooldown one
+// step below the streak (5 minutes doubling, up to an hour).
+[[nodiscard]] std::chrono::seconds rateLimitRecoverySpacing(unsigned int streak);
+// How often an account that is neither selected nor drawing down has its usage read.
+inline constexpr std::chrono::minutes kIdleAccountInterval{30};
+[[nodiscard]] std::chrono::seconds idleAccountInterval(std::chrono::seconds pollInterval);
+// Whether a poll should read this account's usage now (a 429 cooldown is checked separately). The selected account,
+// an account drawing down, and an account whose last read did not come back current follow the normal cadence; an
+// idle account is read every idleAccountInterval. A manual refresh reads every account.
+[[nodiscard]] bool accountUsageReadDue(const ProviderSnapshot& account, bool selected, bool manual,
+                                       std::optional<TimePoint> lastRead, TimePoint now, std::chrono::seconds pollInterval);
 // Local CLI logs show this account spending tokens, even if the usage endpoint has no new numbers.
 void markLocalDrawdown(ProviderSnapshot& provider, TimePoint now);
 // A poll result carries the drawdown times from when it started; keep any later local drawdown.
