@@ -1,5 +1,6 @@
 #include "activity_history.hpp"
 #include "running_agents.hpp"
+#include "hype_suite.hpp"
 #include "alert_engine.hpp"
 #include "auto_reauth.hpp"
 #include "browser_cookies.hpp"
@@ -123,9 +124,10 @@ constexpr COLORREF kAlarmRowTrack = RGB(118, 18, 28);
 constexpr COLORREF kAlarmRowFill = RGB(255, 176, 168);
 constexpr int kMonitorLogicalMinWidth = 196;
 constexpr int kMonitorMinWindowWidth = 140;
-constexpr int kMonitorResizeEdge = 8;
-constexpr int kMonitorCorner = 14;
 constexpr int kMonitorFontPx = 16;
+// Bar labels and agent counts use the suite's small text, so a bar every kMonitorBarPitch px leaves room for them.
+constexpr int kMonitorSmallFontPx = 13;
+constexpr int kMonitorBarPitch = 14;
 constexpr int kMonitorDefaultWidth = 230;
 constexpr int kMonitorClickSlop = 4;
 constexpr int kActivityMinWindowWidth = 420;
@@ -137,7 +139,7 @@ constexpr COLORREF kMonitorBackground = RGB(31, 33, 39);
 constexpr COLORREF kDayMarker = RGB(126, 212, 255);
 constexpr COLORREF kActivityBackground = RGB(31, 33, 39);
 constexpr COLORREF kActivityText = RGB(232, 233, 236);
-constexpr COLORREF kActivityMuted = RGB(154, 160, 172);
+constexpr COLORREF kActivityMuted = RGB(148, 152, 160);
 // Empty cell plus four increasing greens. The legend draws all five, less to more.
 constexpr COLORREF kActivityGreenLevels[] = {
     RGB(22, 40, 28),
@@ -178,6 +180,7 @@ enum ControlId {
     IdTrayActivity,
     IdTrayQuit,
     IdTrayAgents,
+    IdTrayAutoTile,
     IdWslUserFirst = 500,
 };
 
@@ -3439,11 +3442,14 @@ private:
     static void applyWorkerPriorities();
     [[nodiscard]] double monitorScale() const;
     [[nodiscard]] POINT toLogical(POINT client) const;
-    enum class ResizeEdge { None, Right, Bottom, Corner };
-    [[nodiscard]] ResizeEdge resizeEdgeAt(POINT client) const;
+    // Hype suite participation (HYPE-SUITE.md): n is the window's place in this app's rank order.
+    void setSuiteRole(HWND window, int n, int minWidth, int prefWidth, double ratio);
+    void saveWindowFrame(HWND window, const wchar_t* key) const;
+    bool restoreWindowFrame(HWND window, const wchar_t* key);
+    void rescueWindows();
+    [[nodiscard]] hypesuite::Sizing aspectSizing(HWND window, int minWidth, double logicalWidth, double logicalHeight) const;
     [[nodiscard]] double activityScale() const;
     [[nodiscard]] POINT activityToLogical(POINT client) const;
-    [[nodiscard]] ResizeEdge activityResizeEdgeAt(POINT client) const;
     bool refresh(bool queueIfBusy = false, bool scheduled = false);
     void startSessionLogScan();
     void startAgentScan(bool full);
@@ -3492,6 +3498,8 @@ private:
     void syncGoogleSecretControls();
     [[nodiscard]] HWND dialogParent() const;
     [[nodiscard]] const MetricHit* hitAt(POINT client) const;
+    [[nodiscard]] std::optional<std::pair<std::size_t, DWORD>> monitorBlockAt(POINT client) const;
+    void setMonitorHover(std::optional<std::pair<std::size_t, DWORD>> hover);
     [[nodiscard]] ActivityFocus activityFocusAt(POINT client) const;
     void setActivityFocus(ActivityFocus focus);
     [[nodiscard]] const ProviderSnapshot& hitSnapshotFor(const MetricHit& hit) const;
@@ -3546,18 +3554,32 @@ private:
     std::vector<MetricHit> hits_;
     std::wstring activeTooltip_;
     std::size_t selectedProvider_{0};
-    bool dragging_{false};
-    bool resizing_{false};
-    POINT dragStart_{};
-    POINT windowStart_{};
-    POINT resizeCursorStart_{};
-    int resizeStartWidth_{};
-    ResizeEdge resizeEdge_{ResizeEdge::None};
     HBITMAP monitorBitmap_{};
     void* monitorBits_{};
     int monitorBmpW_{};
     int monitorBmpH_{};
     int logicalWidth_{kMonitorDefaultWidth};
+    // The width the panel's text asks for, which Auto tile prefers.
+    int naturalWidth_{kMonitorDefaultWidth};
+    // One heading per provider, then one block of bars per account, in logical pixels.
+    struct MonitorHeading {
+        std::size_t provider{0};
+        int top{0};
+        std::wstring label;
+    };
+    struct MonitorBlock {
+        std::size_t provider{0};
+        MonitorAccount account;
+        int top{0};
+        int bottom{0};
+        int firstBar{0};
+        // The provider's agent-count column, shared by its accounts so their bars line up.
+        int countWidth{0};
+    };
+    std::vector<MonitorHeading> monitorHeadings_;
+    std::vector<MonitorBlock> monitorBlocks_;
+    // The account block under the pointer: provider index and slot.
+    std::optional<std::pair<std::size_t, DWORD>> monitorHover_;
     int logicalHeight_{48};
     AlertEngine alerts_;
     TokenHistory activityHistory_;
@@ -3583,12 +3605,7 @@ private:
     HBITMAP agentsBitmap_{};
     int agentsBmpW_{};
     int agentsBmpH_{};
-    bool agentsDragging_{false};
-    bool agentsResizing_{false};
     bool agentsTracking_{false};
-    POINT agentsDragStart_{};
-    POINT agentsWindowStart_{};
-    int agentsResizeStartWidth_{};
     // Lines under the pointer, by key; the total line's key is empty.
     std::vector<std::string> agentsHover_;
     std::wstring agentsTooltipText_;
@@ -3599,15 +3616,13 @@ private:
     void* activityBits_{};
     int activityBmpW_{};
     int activityBmpH_{};
+    hypesuite::Drag floatingDrag_;
+    hypesuite::Drag activityDrag_;
+    hypesuite::Drag agentsDrag_;
+    // Where the right-click that opened the menu was, for Auto tile.
+    POINT menuPoint_{};
     int activityLogicalWidth_{1};
     int activityLogicalHeight_{1};
-    bool activityDragging_{false};
-    bool activityResizing_{false};
-    POINT activityDragStart_{};
-    POINT activityWindowStart_{};
-    POINT activityResizeCursorStart_{};
-    int activityResizeStartWidth_{};
-    ResizeEdge activityResizeEdge_{ResizeEdge::None};
     std::vector<ULONGLONG> rowFlashUntil_;
     std::vector<char> rowFlashAlarm_;
     std::vector<unsigned char> soundBuffer_;
@@ -3640,6 +3655,7 @@ LRESULT CALLBACK App::floatingProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
+    if (message == WM_NCDESTROY) hypesuite::removeProperties(hwnd);
     if (auto* self = appFrom(hwnd)) return self->onFloating(hwnd, message, wParam, lParam);
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
@@ -3667,6 +3683,7 @@ LRESULT CALLBACK App::activityProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
+    if (message == WM_NCDESTROY) hypesuite::removeProperties(hwnd);
     if (auto* self = appFrom(hwnd)) return self->onActivity(hwnd, message, wParam, lParam);
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
@@ -3676,6 +3693,7 @@ LRESULT CALLBACK App::agentsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
+    if (message == WM_NCDESTROY) hypesuite::removeProperties(hwnd);
     if (auto* self = appFrom(hwnd)) return self->onAgents(hwnd, message, wParam, lParam);
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
@@ -3823,14 +3841,18 @@ std::wstring runningAgentsLabel(int count) {
     return std::to_wstring(count);
 }
 
-std::wstring monitorRowLabel(const Provider& provider, const MonitorAccount& account, const ProviderSnapshot& snapshot) {
+// The provider's name, with a sign-in or stale note when any of its shown accounts needs one. Which account it is
+// shows in that account's tooltip.
+std::wstring monitorHeadingLabel(const Provider& provider, const std::vector<MonitorAccount>& accounts) {
     std::wstring label = provider.definition.name;
-    if (provider.monitorAccounts.size() > 1) label += L" — " + accountLabel(provider.definition.id, account.slot);
-    if (providerAuthenticationFailed(snapshot)) {
+    const auto stale = [](const MonitorAccount& account) {
+        return std::ranges::any_of(account.snapshot.metrics, [](const Metric& metric) {
+            return metric.visibleOnMonitor() && (metric.state == MetricState::Stale || metric.state == MetricState::Error);
+        });
+    };
+    if (std::ranges::any_of(accounts, [](const MonitorAccount& account) { return providerAuthenticationFailed(account.snapshot); })) {
         label += L"  ·  Sign in";
-    } else if (std::ranges::any_of(snapshot.metrics, [](const Metric& metric) {
-                   return metric.visibleOnMonitor() && (metric.state == MetricState::Stale || metric.state == MetricState::Error);
-               })) {
+    } else if (std::ranges::any_of(accounts, stale)) {
         label += L"  ·  Stale";
     }
     return label;
@@ -3965,6 +3987,16 @@ bool App::initialize(HINSTANCE instance) {
         static_cast<int>(readDword(L"AgentsY", 200)), agentsWidth, agentsWidth * kAgentsLogicalHeight / kAgentsLogicalWidth,
         nullptr, nullptr, instance_, this);
     if (!trayWindow_ || !floatingWindow_ || !optionsWindow_ || !activityWindow_ || !agentsWindow_) return false;
+    for (HWND window : {floatingWindow_, activityWindow_, agentsWindow_}) {
+        hypesuite::allowPlace(window);
+        hypesuite::squareCorners(window);
+        hypesuite::applyOpacity(window);
+    }
+    hypesuite::setProperties(floatingWindow_, hypesuite::WindowRole{hypesuite::kAppHypeLimits, hypesuite::kAppHypeLimits * 100,
+        hypesuite::Kind::Content, kMonitorMinWindowWidth, logicalHeight_, naturalWidth_, logicalHeight_});
+    setSuiteRole(activityWindow_, 1, kActivityMinWindowWidth, kActivityDefaultWidth,
+                 static_cast<double>(activityLogicalHeight_) / activityLogicalWidth_);
+    setSuiteRole(agentsWindow_, 2, kAgentsMinWindowWidth, kAgentsLogicalWidth, static_cast<double>(kAgentsLogicalHeight) / kAgentsLogicalWidth);
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(optionsWindow_, 20, &dark, sizeof(dark));
@@ -4005,20 +4037,63 @@ bool App::initialize(HINSTANCE instance) {
     refresh();
 
     syncActivityWindowSize();
-    RECT monitorRect{};
-    GetWindowRect(floatingWindow_, &monitorRect);
-    if (!MonitorFromRect(&monitorRect, MONITOR_DEFAULTTONULL)) SetWindowPos(floatingWindow_, nullptr, 30, 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-    RECT activityRect{};
-    GetWindowRect(activityWindow_, &activityRect);
-    if (!MonitorFromRect(&activityRect, MONITOR_DEFAULTTONULL)) SetWindowPos(activityWindow_, nullptr, 30, 160, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    syncAgentsWindowSize(agentsWidth);
+    // Saved frames win. A window saved before them keeps its older position values, and any window whose center is
+    // off every monitor comes back.
+    if (restoreWindowFrame(floatingWindow_, L"MonitorFrame")) syncFloatingWindowSize();
+    if (restoreWindowFrame(activityWindow_, L"ActivityFrame")) syncActivityWindowSize();
+    if (restoreWindowFrame(agentsWindow_, L"AgentsFrame")) {
+        RECT agentsRect{};
+        GetWindowRect(agentsWindow_, &agentsRect);
+        syncAgentsWindowSize(agentsRect.right - agentsRect.left);
+    }
+    rescueWindows();
     if (readDword(L"MonitorVisible", 1)) ShowWindow(floatingWindow_, SW_SHOWNOACTIVATE);
     if (readDword(L"ActivityVisible", 0)) ShowWindow(activityWindow_, SW_SHOWNOACTIVATE);
-    syncAgentsWindowSize(agentsWidth);
-    RECT agentsRect{};
-    GetWindowRect(agentsWindow_, &agentsRect);
-    if (!MonitorFromRect(&agentsRect, MONITOR_DEFAULTTONULL)) SetWindowPos(agentsWindow_, nullptr, 60, 200, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     if (readDword(L"AgentsVisible", 0)) ShowWindow(agentsWindow_, SW_SHOWNOACTIVATE);
     return true;
+}
+
+void App::setSuiteRole(HWND window, int n, int minWidth, int prefWidth, double ratio) {
+    if (!window) return;
+    hypesuite::setProperties(window, hypesuite::WindowRole{
+        hypesuite::kAppHypeLimits, hypesuite::kAppHypeLimits * 100 + n, hypesuite::Kind::Aspect, minWidth,
+        std::max(1, hypesuite::roundAway(minWidth * ratio)), prefWidth, std::max(1, hypesuite::roundAway(prefWidth * ratio))});
+}
+
+hypesuite::Sizing App::aspectSizing(HWND window, int minWidth, double logicalWidth, double logicalHeight) const {
+    const double ratio = std::max(1.0, logicalHeight) / std::max(1.0, logicalWidth);
+    const int width = hypesuite::roundAway(minWidth * hypesuite::windowScale(window));
+    return hypesuite::Sizing{hypesuite::Kind::Aspect, width, std::max(1, hypesuite::roundAway(width * ratio)),
+                             std::max(1.0, logicalWidth), std::max(1.0, logicalHeight)};
+}
+
+void App::saveWindowFrame(HWND window, const wchar_t* key) const {
+    if (!window) return;
+    writeString(key, hypesuite::formatFrame(hypesuite::saveFrame(hypesuite::visibleFrame(window), hypesuite::monitors())));
+}
+
+bool App::restoreWindowFrame(HWND window, const wchar_t* key) {
+    const auto saved = hypesuite::parseFrame(readString(key));
+    if (!window || !saved) return false;
+    const auto frame = hypesuite::windowRectForFrame(window, hypesuite::restoreFrame(*saved, hypesuite::monitors()));
+    SetWindowPos(window, nullptr, frame.left, frame.top, frame.width(), frame.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    return true;
+}
+
+// A window whose center left every monitor goes back where its saved frame says, by the restore rules.
+void App::rescueWindows() {
+    const auto screens = hypesuite::monitors();
+    const std::pair<HWND, const wchar_t*> windows[]{
+        {floatingWindow_, L"MonitorFrame"}, {activityWindow_, L"ActivityFrame"}, {agentsWindow_, L"AgentsFrame"}};
+    for (const auto& [window, key] : windows) {
+        if (!window) continue;
+        const auto current = hypesuite::visibleFrame(window);
+        if (hypesuite::centerOnAnyMonitor(current, screens)) continue;
+        const auto saved = hypesuite::parseFrame(readString(key)).value_or(hypesuite::saveFrame(current, screens));
+        const auto frame = hypesuite::windowRectForFrame(window, hypesuite::restoreFrame(saved, screens));
+        SetWindowPos(window, nullptr, frame.left, frame.top, frame.width(), frame.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 int App::run() {
@@ -4344,17 +4419,6 @@ POINT App::toLogical(POINT client) const {
     return {static_cast<int>(std::lround(client.x / scale)), static_cast<int>(std::lround(client.y / scale))};
 }
 
-App::ResizeEdge App::resizeEdgeAt(POINT client) const {
-    RECT bounds{};
-    GetClientRect(floatingWindow_, &bounds);
-    const bool right = client.x >= bounds.right - kMonitorResizeEdge;
-    const bool bottom = client.y >= bounds.bottom - kMonitorResizeEdge;
-    if (right && bottom) return ResizeEdge::Corner;
-    if (right) return ResizeEdge::Right;
-    if (bottom) return ResizeEdge::Bottom;
-    return ResizeEdge::None;
-}
-
 void App::destroyMonitorBitmap() {
     if (monitorBitmap_) {
         DeleteObject(monitorBitmap_);
@@ -4367,79 +4431,104 @@ void App::destroyMonitorBitmap() {
 
 void App::layoutMonitor() {
     hits_.clear();
+    monitorHeadings_.clear();
+    monitorBlocks_.clear();
     HDC dc = GetDC(floatingWindow_);
     if (!dc) {
-        logicalWidth_ = kMonitorLogicalMinWidth;
+        logicalWidth_ = naturalWidth_ = kMonitorLogicalMinWidth;
         logicalHeight_ = 48;
         return;
     }
     const auto oldFont = SelectObject(dc, font_);
+    const auto textWidth = [&](const std::wstring& text) {
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+        return static_cast<int>(size.cx);
+    };
+
+    // The text decides the preferred width; the window's own width, at its DPI, decides the drawn width.
+    struct Group {
+        std::size_t provider;
+        std::wstring label;
+        std::vector<MonitorAccount> accounts;
+        int countWidth;
+    };
+    std::vector<Group> groups;
     int maxText = 0;
-    bool any = false;
-    for (const auto& provider : providers_) {
-        const auto rows = monitorRowsFor(provider);
-        for (const auto& account : rows) {
-            if (!monitorIncludesProvider(account.snapshot)) continue;
-            any = true;
-            const std::wstring label = monitorRowLabel(provider, account, account.snapshot);
-            SIZE size{};
-            GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
-            int width = static_cast<int>(size.cx);
-            if (const int agents = runningAgentsFor(provider, account.slot); agents > 0) {
-                const auto count = runningAgentsLabel(agents);
-                SIZE countSize{};
-                GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &countSize);
-                width += kAgentCountGap + static_cast<int>(countSize.cx);
-            }
-            maxText = std::max(maxText, width);
+    for (std::size_t providerIndex = 0; providerIndex < providers_.size(); ++providerIndex) {
+        const auto& provider = providers_[providerIndex];
+        std::vector<MonitorAccount> shown;
+        for (auto& account : monitorRowsFor(provider)) {
+            if (monitorIncludesProvider(account.snapshot)) shown.push_back(std::move(account));
         }
+        if (shown.empty()) continue;
+        Group group{providerIndex, monitorHeadingLabel(provider, shown), std::move(shown), 0};
+        maxText = std::max(maxText, textWidth(group.label));
+        for (const auto& account : group.accounts) {
+            if (const int agents = runningAgentsFor(provider, account.slot); agents > 0) {
+                group.countWidth = std::max(group.countWidth, textWidth(runningAgentsLabel(agents)));
+            }
+        }
+        groups.push_back(std::move(group));
     }
-
     constexpr wchar_t kEmpty[] = L"Configure an account in Options";
-    SIZE emptySize{};
-    GetTextExtentPoint32W(dc, kEmpty, static_cast<int>(wcslen(kEmpty)), &emptySize);
-    if (!any) maxText = std::max(maxText, static_cast<int>(emptySize.cx));
-
-    logicalWidth_ = std::max(kMonitorLogicalMinWidth, std::max(maxText + 20, 162));
+    if (groups.empty()) maxText = std::max(maxText, textWidth(kEmpty));
+    naturalWidth_ = std::max(kMonitorLogicalMinWidth, maxText + 20);
+    RECT client{};
+    GetClientRect(floatingWindow_, &client);
+    const double scale = hypesuite::windowScale(floatingWindow_);
+    logicalWidth_ = client.right > 0 ? std::max(kMonitorMinWindowWidth, hypesuite::roundAway(client.right / scale)) : naturalWidth_;
 
     int y = 8;
-    if (!any) {
+    if (groups.empty()) {
         RECT wrap{10, 12, logicalWidth_ - 10, 12};
         DrawTextW(dc, kEmpty, -1, &wrap, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         logicalHeight_ = std::max(48, static_cast<int>(wrap.bottom) + 12);
     } else {
-        for (std::size_t providerIndex = 0; providerIndex < providers_.size(); ++providerIndex) {
-            const auto& provider = providers_[providerIndex];
-            const auto rows = monitorRowsFor(provider);
-            for (const auto& account : rows) {
-            if (!monitorIncludesProvider(account.snapshot)) continue;
-            const int nameTop = y;
-            std::optional<std::size_t> firstMetric;
-            y += 20;
-            const bool authFailed = providerAuthenticationFailed(account.snapshot);
-            bool drewBar = false;
-            for (std::size_t metricIndex = 0; metricIndex < account.snapshot.metrics.size(); ++metricIndex) {
-                const auto& metric = account.snapshot.metrics[metricIndex];
-                if (!metric.visibleOnMonitor() || !metric.remainingFraction()) continue;
-                if (!firstMetric) firstMetric = metricIndex;
-                hits_.push_back({RECT{8, y - 5, logicalWidth_ - 8, y + 11}, providerIndex, metricIndex, account.slot});
-                y += 13;
-                drewBar = true;
-            }
-            if (authFailed && !drewBar) {
-                for (std::size_t metricIndex = 0; metricIndex < account.snapshot.metrics.size(); ++metricIndex) {
-                    if (!account.snapshot.metrics[metricIndex].visibleOnMonitor()) continue;
-                    firstMetric = metricIndex;
-                    hits_.push_back({RECT{8, y - 2, logicalWidth_ - 8, y + 16}, providerIndex, metricIndex, account.slot});
-                    y += 16;
-                    break;
+        for (auto& group : groups) {
+            const auto& provider = providers_[group.provider];
+            const int headingTop = y;
+            monitorHeadings_.push_back({group.provider, headingTop, std::move(group.label)});
+            y += 25;
+            std::optional<MetricHit> headingHit;
+            for (auto& account : group.accounts) {
+                MonitorBlock block{group.provider, account, y - 6, 0, y, group.countWidth};
+                const auto& snapshot = block.account.snapshot;
+                std::optional<std::size_t> firstMetric;
+                bool drewBar = false;
+                for (std::size_t metricIndex = 0; metricIndex < snapshot.metrics.size(); ++metricIndex) {
+                    const auto& metric = snapshot.metrics[metricIndex];
+                    if (!metric.visibleOnMonitor() || !metric.remainingFraction()) continue;
+                    if (!firstMetric) firstMetric = metricIndex;
+                    hits_.push_back({RECT{8, y - 6, logicalWidth_ - 8, y + 8}, group.provider, metricIndex, account.slot});
+                    y += kMonitorBarPitch;
+                    drewBar = true;
                 }
+                if (providerAuthenticationFailed(snapshot) && !drewBar) {
+                    for (std::size_t metricIndex = 0; metricIndex < snapshot.metrics.size(); ++metricIndex) {
+                        if (!snapshot.metrics[metricIndex].visibleOnMonitor()) continue;
+                        firstMetric = metricIndex;
+                        hits_.push_back({RECT{8, y - 6, logicalWidth_ - 8, y + 12}, group.provider, metricIndex, account.slot});
+                        y += 18;
+                        break;
+                    }
+                }
+                block.bottom = y - 5;
+                if (firstMetric) {
+                    hits_.push_back({RECT{0, block.top, logicalWidth_, block.bottom}, group.provider, *firstMetric, account.slot});
+                    // The heading stands for the selected account, else the first one shown.
+                    if (!headingHit || account.slot == activeAccount(provider.definition.id)) {
+                        headingHit = MetricHit{RECT{0, headingTop, logicalWidth_, headingTop + 19}, group.provider, *firstMetric, account.slot};
+                    }
+                }
+                monitorBlocks_.push_back(std::move(block));
+                // A gap between accounts, so each account's bars read as one row.
+                y += 5;
             }
-            y += 6;
-            if (firstMetric) hits_.push_back({RECT{0, nameTop, logicalWidth_, y}, providerIndex, *firstMetric, account.slot});
-            }
+            if (headingHit) hits_.push_back(*headingHit);
+            y += 2;
         }
-        logicalHeight_ = std::max(48, y + 3);
+        logicalHeight_ = std::max(48, y + 1);
     }
     SelectObject(dc, oldFont);
     ReleaseDC(floatingWindow_, dc);
@@ -4453,14 +4542,16 @@ void App::syncFloatingWindowSize() {
     GetClientRect(floatingWindow_, &client);
     int width = client.right - client.left;
     if (width <= 0) width = window.right - window.left;
-    width = std::max(width, kMonitorMinWindowWidth);
+    const double scale = hypesuite::windowScale(floatingWindow_);
+    width = std::max(width, hypesuite::roundAway(kMonitorMinWindowWidth * scale));
+    // The height follows the content at the window's DPI; the width is the user's (or Auto tile's) and only stretches the bars.
     const int height = std::max(1, static_cast<int>(std::lround(
-        static_cast<double>(logicalHeight_) * static_cast<double>(width) / static_cast<double>(logicalWidth_))));
+        static_cast<double>(logicalHeight_) * static_cast<double>(width) / static_cast<double>(std::max(1, logicalWidth_)))));
     if (window.right - window.left != width || window.bottom - window.top != height) {
         SetWindowPos(floatingWindow_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * monitorScale())));
-    SetWindowRgn(floatingWindow_, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
+    hypesuite::setProperties(floatingWindow_, hypesuite::WindowRole{hypesuite::kAppHypeLimits, hypesuite::kAppHypeLimits * 100,
+        hypesuite::Kind::Content, kMonitorMinWindowWidth, logicalHeight_, naturalWidth_, logicalHeight_});
 }
 
 void App::renderMonitorBitmap() {
@@ -4489,6 +4580,9 @@ void App::renderMonitorBitmap() {
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     const auto oldFont = SelectObject(mem, drawFont);
+    HFONT smallFont = CreateFontW(-kMonitorSmallFontPx * renderScale, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
     RECT full{0, 0, bmpW, bmpH};
     HBRUSH background = CreateSolidBrush(kMonitorBackground);
@@ -4502,8 +4596,7 @@ void App::renderMonitorBitmap() {
         return RECT{rect.left * s, rect.top * s, rect.right * s, rect.bottom * s};
     };
 
-    int y = 8;
-    bool any = false;
+    const bool any = !monitorBlocks_.empty();
     const ULONGLONG nowTick = GetTickCount64();
     const auto now = std::chrono::system_clock::now();
     const auto today = localCivilDay(now);
@@ -4514,68 +4607,81 @@ void App::renderMonitorBitmap() {
         if (!nextMarkerUpdate || changeAt < *nextMarkerUpdate) nextMarkerUpdate = changeAt;
     };
     bool fading = false;
-    for (std::size_t providerIndex = 0; providerIndex < providers_.size(); ++providerIndex) {
-        const auto& provider = providers_[providerIndex];
-        const auto rows = monitorRowsFor(provider);
-        const DWORD selectedSlot = activeAccount(provider.definition.id);
-        const bool providerFlashing = providerIndex < rowFlashUntil_.size() && rowFlashUntil_[providerIndex] > nowTick;
-        const bool alarmFlash = providerFlashing && providerIndex < rowFlashAlarm_.size() && rowFlashAlarm_[providerIndex];
-        for (const auto& account : rows) {
-        if (!monitorIncludesProvider(account.snapshot)) continue;
-        any = true;
-        // A low-balance alarm tints only the selected account. A reset still tints every row of that provider.
-        const bool flashing = providerFlashing && (!alarmFlash || account.slot == selectedSlot);
-        const bool authFailed = !flashing && providerAuthenticationFailed(account.snapshot);
+    const auto accountActivity = [&](const MonitorAccount& account) {
         double activity = 0.0;
         for (const auto& metric : account.snapshot.metrics) {
-            if (!metric.visibleOnMonitor()) continue;
-            activity = std::max(activity, usageActivityBrightness(metric.lastDrawdownAt, now));
+            if (metric.visibleOnMonitor()) activity = std::max(activity, usageActivityBrightness(metric.lastDrawdownAt, now));
         }
+        return activity;
+    };
+    const auto flashState = [&](std::size_t providerIndex, DWORD slot) {
+        const bool providerFlashing = providerIndex < rowFlashUntil_.size() && rowFlashUntil_[providerIndex] > nowTick;
+        const bool alarm = providerFlashing && providerIndex < rowFlashAlarm_.size() && rowFlashAlarm_[providerIndex];
+        // A low-balance alarm tints only the selected account. A reset still tints every account of that provider.
+        const bool flashing = providerFlashing && (!alarm || slot == activeAccount(providers_[providerIndex].definition.id));
+        return std::pair{flashing, alarm};
+    };
+
+    for (const auto& heading : monitorHeadings_) {
+        const auto& provider = providers_[heading.provider];
+        const DWORD selectedSlot = activeAccount(provider.definition.id);
+        double activity = 0.0;
+        bool idle = true;
+        for (const auto& block : monitorBlocks_) {
+            if (block.provider != heading.provider) continue;
+            const double blockActivity = accountActivity(block.account);
+            activity = std::max(activity, blockActivity);
+            idle = idle && block.account.slot != selectedSlot && blockActivity <= 0.0;
+        }
+        COLORREF color = lerpColor(RGB(148, 152, 160), RGB(248, 250, 252), activity);
+        if (idle) color = lerpColor(color, kMonitorBackground, kIdleAccountDim);
+        SetTextColor(mem, color);
+        RECT nameRect = scaled({10, heading.top, logicalWidth_ - 10, heading.top + 20});
+        DrawTextW(mem, heading.label.c_str(), -1, &nameRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    for (const auto& block : monitorBlocks_) {
+        const auto& provider = providers_[block.provider];
+        const auto& account = block.account;
+        const auto [flashing, alarmFlash] = flashState(block.provider, account.slot);
+        const bool authFailed = !flashing && providerAuthenticationFailed(account.snapshot);
+        const double activity = accountActivity(account);
         fading = fading || activity > 0.0;
-        const bool idle = !flashing && !authFailed && account.slot != selectedSlot && activity <= 0.0;
+        const bool idle = !flashing && !authFailed && account.slot != activeAccount(provider.definition.id) && activity <= 0.0;
         auto shade = [idle](COLORREF color) { return idle ? lerpColor(color, kMonitorBackground, kIdleAccountDim) : color; };
-        int rowBottom = y + 20;
-        int visibleBars = 0;
-        for (const auto& metric : account.snapshot.metrics) {
-            if (metric.visibleOnMonitor() && metric.remainingFraction()) ++visibleBars;
-        }
-        rowBottom += visibleBars > 0 ? visibleBars * 13 : (authFailed ? 16 : 0);
-        rowBottom += 6;
-        if (flashing) {
-            RECT row = scaled({0, y - 1, logicalWidth_, rowBottom - 1});
-            HBRUSH tint = CreateSolidBrush(alarmFlash ? kAlarmRowBackground : kResetRowBackground);
+        const bool hovered = monitorHover_ && monitorHover_->first == block.provider && monitorHover_->second == account.slot;
+        RECT row = scaled({0, block.top, logicalWidth_, block.bottom});
+        if (flashing || authFailed || hovered) {
+            const COLORREF tintColor = flashing ? (alarmFlash ? kAlarmRowBackground : kResetRowBackground)
+                : authFailed ? kAuthRowBackground
+                             : hypesuite::colorRef(hypesuite::blend(hypesuite::color::background, 0xffffff, 0.07));
+            HBRUSH tint = CreateSolidBrush(tintColor);
             FillRect(mem, &row, tint);
             DeleteObject(tint);
-            SetTextColor(mem, alarmFlash ? kAlarmRowText : kResetRowText);
-        } else if (authFailed) {
-            RECT row = scaled({0, y - 1, logicalWidth_, rowBottom - 1});
-            HBRUSH tint = CreateSolidBrush(kAuthRowBackground);
-            FillRect(mem, &row, tint);
-            DeleteObject(tint);
-            SetTextColor(mem, kAuthRowText);
-        } else {
-            SetTextColor(mem, shade(lerpColor(RGB(148, 152, 160), RGB(248, 250, 252), activity)));
         }
-        const std::wstring rowLabel = monitorRowLabel(provider, account, account.snapshot);
-        RECT nameRect = scaled({10, y, logicalWidth_ - 10, y + 20});
-        DrawTextW(mem, rowLabel.c_str(), -1, &nameRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        if (flashing) SetTextColor(mem, alarmFlash ? kAlarmRowText : kResetRowText);
+        else if (authFailed) SetTextColor(mem, kAuthRowText);
+        else SetTextColor(mem, shade(lerpColor(RGB(148, 152, 160), RGB(248, 250, 252), activity)));
+        const int countColumn = block.countWidth > 0 ? block.countWidth + 6 : 0;
+        SelectObject(mem, smallFont);
         if (const int agents = runningAgentsFor(provider, account.slot); agents > 0) {
             const auto previous = GetTextColor(mem);
             if (!flashing && !authFailed) SetTextColor(mem, shade(kAgentCountText));
             const auto count = runningAgentsLabel(agents);
-            DrawTextW(mem, count.c_str(), -1, &nameRect, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            RECT countRect = scaled({logicalWidth_ - 10 - block.countWidth, block.firstBar - 5, logicalWidth_ - 10, block.firstBar + 11});
+            DrawTextW(mem, count.c_str(), -1, &countRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
             SetTextColor(mem, previous);
         }
-        y += 20;
+        int y = block.firstBar;
         bool drewBar = false;
         for (const auto& metric : account.snapshot.metrics) {
             if (!metric.visibleOnMonitor() || !metric.remainingFraction()) continue;
             drewBar = true;
             const wchar_t* label = monitorBarLabel(provider.definition.id, metric.kind);
             const bool wideLabel = provider.definition.id == L"mistral";
-            RECT labelRect = scaled({12, y - 3, wideLabel ? 58 : 28, y + 12});
-            DrawTextW(mem, label, -1, &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
-            RECT bar = scaled({wideLabel ? 62 : 30, y, logicalWidth_ - 12, y + 6});
+            RECT labelRect = scaled({12, y - 5, wideLabel ? 58 : 28, y + 11});
+            DrawTextW(mem, label, -1, &labelRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+            RECT bar = scaled({wideLabel ? 62 : 30, y, std::max(wideLabel ? 72 : 40, logicalWidth_ - 12 - countColumn), y + 6});
             HBRUSH track = CreateSolidBrush(flashing ? (alarmFlash ? kAlarmRowTrack : kResetRowTrack) : (authFailed ? kAuthRowTrack : shade(lerpColor(RGB(46, 48, 56), RGB(78, 82, 94), activity))));
             FillRect(mem, &bar, track);
             DeleteObject(track);
@@ -4607,15 +4713,13 @@ void App::renderMonitorBitmap() {
                 drawMarker(dayMarker->fraction, bar.top - 2 * s, bar.top + 2 * s, kDayMarker);
                 scheduleMarkerUpdate(nextMidnight);
             }
-            y += 13;
+            y += kMonitorBarPitch;
         }
         if (authFailed && !drewBar) {
-            RECT loginRect = scaled({12, y - 2, logicalWidth_ - 10, y + 16});
-            DrawTextW(mem, L"Login required", -1, &loginRect, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
-            y += 16;
+            RECT loginRect = scaled({12, y - 5, logicalWidth_ - 10, y + 11});
+            DrawTextW(mem, L"Login required", -1, &loginRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
         }
-        y += 6;
-        }
+        SelectObject(mem, drawFont);
     }
     if (!any) {
         RECT empty = scaled({10, 12, logicalWidth_ - 10, logicalHeight_ - 8});
@@ -4633,6 +4737,7 @@ void App::renderMonitorBitmap() {
 
     SelectObject(mem, oldFont);
     DeleteObject(drawFont);
+    DeleteObject(smallFont);
     SelectObject(mem, oldBmp);
     DeleteDC(mem);
     ReleaseDC(floatingWindow_, windowDc);
@@ -4655,6 +4760,7 @@ void App::paintFloating() {
         SelectObject(mem, oldBmp);
         DeleteDC(mem);
     }
+    hypesuite::drawBorder(dc, client, hypesuite::windowScale(floatingWindow_));
     EndPaint(floatingWindow_, &paint);
 }
 
@@ -5224,6 +5330,21 @@ const MetricHit* App::hitAt(POINT client) const {
     return found == hits_.end() ? nullptr : &*found;
 }
 
+std::optional<std::pair<std::size_t, DWORD>> App::monitorBlockAt(POINT client) const {
+    const POINT logical = toLogical(client);
+    for (const auto& block : monitorBlocks_) {
+        if (logical.y >= block.top && logical.y < block.bottom) return std::pair{block.provider, block.account.slot};
+    }
+    return std::nullopt;
+}
+
+void App::setMonitorHover(std::optional<std::pair<std::size_t, DWORD>> hover) {
+    if (hover == monitorHover_) return;
+    monitorHover_ = hover;
+    destroyMonitorBitmap();
+    InvalidateRect(floatingWindow_, nullptr, FALSE);
+}
+
 ActivityFocus App::activityFocusAt(POINT client) const {
     const auto* hit = hitAt(client);
     if (!hit || hit->provider >= providers_.size()) return {};
@@ -5374,7 +5495,7 @@ void App::showAccountMenu(std::size_t index, POINT screen) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (busy ? MF_GRAYED : 0), 2000, L"Add account...");
-    const UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, dialogParent(), nullptr);
+    const UINT chosen = hypesuite::trackMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, dialogParent());
     DestroyMenu(menu);
     if (chosen == 2000) { selectedProvider_ = index; addAccount(); }
     else if (chosen >= 1000 && chosen < 1100 && selectAccount(index, chosen - 1000)) refresh();
@@ -5710,7 +5831,7 @@ HICON App::createGaugeIcon(std::optional<double> remaining) {
     HBITMAP colorBitmap = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&header), DIB_RGB_COLORS, &raw, nullptr, 0);
     ReleaseDC(nullptr, dc);
     auto* pixels = static_cast<DWORD*>(raw);
-    const COLORREF color = remaining ? remainingColor(*remaining) : RGB(140, 145, 154);
+    const COLORREF color = remaining ? remainingColor(*remaining) : RGB(120, 126, 138);
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
             const double dx = x - 15.5;
@@ -5793,6 +5914,7 @@ void App::toggleMonitor() {
     const bool visible = IsWindowVisible(floatingWindow_) != FALSE;
     ShowWindow(floatingWindow_, visible ? SW_HIDE : SW_SHOWNOACTIVATE);
     writeDword(L"MonitorVisible", !visible);
+    saveWindowFrame(floatingWindow_, L"MonitorFrame");
     if (visible) setActivityFocus({});
 }
 
@@ -5804,11 +5926,14 @@ void App::showTrayMenu() {
     AppendMenuW(menu, MF_STRING, IdTrayRefresh, L"Refresh now");
     AppendMenuW(menu, MF_STRING, IdTrayOptions, L"Options...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IdTrayAutoTile, L"Auto tile");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IdTrayQuit, L"Quit");
     POINT cursor{};
     GetCursorPos(&cursor);
+    menuPoint_ = cursor;
     SetForegroundWindow(trayWindow_);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, 0, trayWindow_, nullptr);
+    hypesuite::trackMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, trayWindow_);
     DestroyMenu(menu);
 }
 
@@ -5872,17 +5997,6 @@ POINT App::activityToLogical(POINT client) const {
     return {static_cast<int>(std::lround(client.x / scale)), static_cast<int>(std::lround(client.y / scale))};
 }
 
-App::ResizeEdge App::activityResizeEdgeAt(POINT client) const {
-    RECT bounds{};
-    GetClientRect(activityWindow_, &bounds);
-    const bool right = client.x >= bounds.right - kMonitorResizeEdge;
-    const bool bottom = client.y >= bounds.bottom - kMonitorResizeEdge;
-    if (right && bottom) return ResizeEdge::Corner;
-    if (right) return ResizeEdge::Right;
-    if (bottom) return ResizeEdge::Bottom;
-    return ResizeEdge::None;
-}
-
 void App::destroyActivityBitmap() {
     if (!activityBitmap_) return;
     DeleteObject(activityBitmap_);
@@ -5909,8 +6023,8 @@ void App::syncActivityWindowSize() {
     if (window.right - window.left != width || window.bottom - window.top != height) {
         SetWindowPos(activityWindow_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * activityScale())));
-    SetWindowRgn(activityWindow_, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
+    setSuiteRole(activityWindow_, 1, kActivityMinWindowWidth, kActivityDefaultWidth,
+                 static_cast<double>(activityLogicalHeight_) / activityLogicalWidth_);
 }
 
 void App::renderActivityBitmap() {
@@ -6089,6 +6203,7 @@ void App::paintActivity() {
         SelectObject(mem, oldBmp);
         DeleteDC(mem);
     }
+    hypesuite::drawBorder(dc, client, hypesuite::windowScale(activityWindow_));
     EndPaint(activityWindow_, &paint);
 }
 
@@ -6098,6 +6213,7 @@ void App::toggleActivity() {
     if (visible) {
         ShowWindow(activityWindow_, SW_HIDE);
         writeDword(L"ActivityVisible", 0);
+        saveWindowFrame(activityWindow_, L"ActivityFrame");
         return;
     }
     syncActivityWindowSize();
@@ -6107,6 +6223,7 @@ void App::toggleActivity() {
     ShowWindow(activityWindow_, SW_SHOW);
     SetForegroundWindow(activityWindow_);
     writeDword(L"ActivityVisible", 1);
+    saveWindowFrame(activityWindow_, L"ActivityFrame");
     if (floatingWindow_ && IsWindowVisible(floatingWindow_)) {
         POINT cursor{};
         if (GetCursorPos(&cursor)) {
@@ -6122,7 +6239,18 @@ void App::toggleActivity() {
 }
 
 LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == hypesuite::placeMessage()) {
+        hypesuite::applyPlace(hwnd, lParam);
+        destroyActivityBitmap();
+        syncActivityWindowSize();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        saveWindowFrame(hwnd, L"ActivityFrame");
+        return 0;
+    }
     switch (message) {
+    case WM_DPICHANGED:
+        rescueWindows();
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_SETCURSOR:
@@ -6130,55 +6258,26 @@ LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             POINT cursor{};
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
-            switch (activityResizeEdgeAt(cursor)) {
-            case ResizeEdge::Right: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
-            case ResizeEdge::Bottom: SetCursor(LoadCursorW(nullptr, IDC_SIZENS)); return TRUE;
-            case ResizeEdge::Corner: SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE;
-            case ResizeEdge::None: break;
+            if (const auto shape = hypesuite::cursorFor(hypesuite::edgesAt(hwnd, cursor))) {
+                SetCursor(LoadCursorW(nullptr, shape));
+                return TRUE;
             }
         }
         break;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        GetCursorPos(&activityDragStart_);
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        if (const auto edge = activityResizeEdgeAt(point); edge != ResizeEdge::None) {
-            activityResizing_ = true;
-            activityResizeEdge_ = edge;
-            activityResizeCursorStart_ = activityDragStart_;
-            activityResizeStartWidth_ = static_cast<int>(rect.right - rect.left);
-        } else {
-            activityDragging_ = true;
-            activityWindowStart_ = {rect.left, rect.top};
-        }
-        SetCapture(hwnd);
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        activityDrag_.begin(hwnd, cursor, hypesuite::edgesAt(hwnd, point));
         return 0;
     }
     case WM_MOUSEMOVE: {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const int dragDx = std::abs(static_cast<int>(cursor.x - activityDragStart_.x));
-        const int dragDy = std::abs(static_cast<int>(cursor.y - activityDragStart_.y));
-        const bool pastSlop = dragDx > kMonitorClickSlop || dragDy > kMonitorClickSlop;
-        if (activityResizing_ && (wParam & MK_LBUTTON) && pastSlop) {
-            const double aspect = static_cast<double>(activityLogicalWidth_) / static_cast<double>(std::max(1, activityLogicalHeight_));
-            const int dx = static_cast<int>(cursor.x - activityResizeCursorStart_.x);
-            const int dy = static_cast<int>(std::lround((cursor.y - activityResizeCursorStart_.y) * aspect));
-            int delta = dx;
-            if (activityResizeEdge_ == ResizeEdge::Bottom) delta = dy;
-            else if (activityResizeEdge_ == ResizeEdge::Corner) delta = std::abs(dx) >= std::abs(dy) ? dx : dy;
-            const int width = std::max(activityResizeStartWidth_ + delta, kActivityMinWindowWidth);
-            const int height = std::max(1, static_cast<int>(std::lround(
-                static_cast<double>(activityLogicalHeight_) * width / static_cast<double>(activityLogicalWidth_))));
-            SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * activityScale())));
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
-            return 0;
-        }
-        if (activityDragging_ && (wParam & MK_LBUTTON) && pastSlop) {
-            SetWindowPos(hwnd, nullptr, activityWindowStart_.x + cursor.x - activityDragStart_.x,
-                         activityWindowStart_.y + cursor.y - activityDragStart_.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (activityDrag_.active() && (wParam & MK_LBUTTON)) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            if (const auto rect = activityDrag_.step(cursor, aspectSizing(hwnd, kActivityMinWindowWidth, activityLogicalWidth_, activityLogicalHeight_), kMonitorClickSlop)) {
+                SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             return 0;
         }
         if (wParam & MK_LBUTTON) return 0;
@@ -6211,19 +6310,9 @@ LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_LBUTTONUP: {
-        const bool wasResizing = activityResizing_;
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const bool moved = std::abs(static_cast<int>(cursor.x - activityDragStart_.x)) > kMonitorClickSlop
-            || std::abs(static_cast<int>(cursor.y - activityDragStart_.y)) > kMonitorClickSlop;
-        activityDragging_ = false;
-        activityResizing_ = false;
-        ReleaseCapture();
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        writeDword(L"ActivityX", static_cast<DWORD>(rect.left));
-        writeDword(L"ActivityY", static_cast<DWORD>(rect.top));
-        writeDword(L"ActivityWidth", static_cast<DWORD>(rect.right - rect.left));
+        const bool wasResizing = activityDrag_.resizing();
+        const bool moved = activityDrag_.end();
+        if (moved) saveWindowFrame(hwnd, L"ActivityFrame");
         if (wasResizing && moved) {
             destroyActivityBitmap();
             syncActivityWindowSize();
@@ -6232,8 +6321,7 @@ LRESULT App::onActivity(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_CAPTURECHANGED:
-        activityDragging_ = false;
-        activityResizing_ = false;
+        activityDrag_.cancel();
         return 0;
     case WM_RBUTTONUP:
         showTrayMenu();
@@ -6368,8 +6456,6 @@ void App::syncAgentsWindowSize(int width) {
     width = std::max(width, kAgentsMinWindowWidth);
     const int height = std::max(1, width * kAgentsLogicalHeight / kAgentsLogicalWidth);
     SetWindowPos(agentsWindow_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    const int corner = std::max(4, kMonitorCorner * width / kAgentsLogicalWidth);
-    SetWindowRgn(agentsWindow_, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
 }
 
 void App::renderAgentsBitmap() {
@@ -6496,6 +6582,7 @@ void App::paintAgents() {
         SelectObject(mem, oldBmp);
         DeleteDC(mem);
     }
+    hypesuite::drawBorder(dc, client, hypesuite::windowScale(agentsWindow_));
     EndPaint(agentsWindow_, &paint);
 }
 
@@ -6505,6 +6592,7 @@ void App::toggleAgents() {
         ShowWindow(agentsWindow_, SW_HIDE);
         SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
         writeDword(L"AgentsVisible", 0);
+        saveWindowFrame(agentsWindow_, L"AgentsFrame");
         return;
     }
     RECT rect{};
@@ -6514,6 +6602,7 @@ void App::toggleAgents() {
     ShowWindow(agentsWindow_, SW_SHOW);
     SetForegroundWindow(agentsWindow_);
     writeDword(L"AgentsVisible", 1);
+    saveWindowFrame(agentsWindow_, L"AgentsFrame");
     InvalidateRect(agentsWindow_, nullptr, FALSE);
 }
 
@@ -6575,12 +6664,20 @@ void App::updateAgentsHover(POINT client) {
 }
 
 LRESULT App::onAgents(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    const auto resizeEdgeAt = [hwnd](POINT point) {
-        RECT bounds{};
-        GetClientRect(hwnd, &bounds);
-        return point.x >= bounds.right - kMonitorResizeEdge || point.y >= bounds.bottom - kMonitorResizeEdge;
-    };
+    if (message == hypesuite::placeMessage()) {
+        hypesuite::applyPlace(hwnd, lParam);
+        RECT rect{};
+        GetWindowRect(hwnd, &rect);
+        syncAgentsWindowSize(rect.right - rect.left);
+        destroyAgentsBitmap();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        saveWindowFrame(hwnd, L"AgentsFrame");
+        return 0;
+    }
     switch (message) {
+    case WM_DPICHANGED:
+        rescueWindows();
+        return 0;
     case WM_CREATE: {
         agentsTooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                          CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, instance_, nullptr);
@@ -6600,39 +6697,27 @@ LRESULT App::onAgents(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             POINT cursor{};
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
-            if (resizeEdgeAt(cursor)) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+            if (const auto shape = hypesuite::cursorFor(hypesuite::edgesAt(hwnd, cursor))) {
+                SetCursor(LoadCursorW(nullptr, shape));
                 return TRUE;
             }
         }
         break;
     case WM_LBUTTONDOWN: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        GetCursorPos(&agentsDragStart_);
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        agentsResizing_ = resizeEdgeAt(point);
-        agentsDragging_ = !agentsResizing_;
-        agentsResizeStartWidth_ = static_cast<int>(rect.right - rect.left);
-        agentsWindowStart_ = {rect.left, rect.top};
+        POINT cursor{};
+        GetCursorPos(&cursor);
         SendMessageW(agentsTooltip_, TTM_TRACKACTIVATE, FALSE, 0);
-        SetCapture(hwnd);
+        agentsDrag_.begin(hwnd, cursor, hypesuite::edgesAt(hwnd, point));
         return 0;
     }
     case WM_MOUSEMOVE: {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const int dx = static_cast<int>(cursor.x - agentsDragStart_.x);
-        const int dy = static_cast<int>(cursor.y - agentsDragStart_.y);
-        const bool pastSlop = std::abs(dx) > kMonitorClickSlop || std::abs(dy) > kMonitorClickSlop;
-        if (agentsResizing_ && (wParam & MK_LBUTTON) && pastSlop) {
-            const int byHeight = dy * kAgentsLogicalWidth / kAgentsLogicalHeight;
-            syncAgentsWindowSize(agentsResizeStartWidth_ + (std::abs(dx) >= std::abs(byHeight) ? dx : byHeight));
-            return 0;
-        }
-        if (agentsDragging_ && (wParam & MK_LBUTTON) && pastSlop) {
-            SetWindowPos(hwnd, nullptr, agentsWindowStart_.x + dx, agentsWindowStart_.y + dy, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (agentsDrag_.active() && (wParam & MK_LBUTTON)) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            if (const auto rect = agentsDrag_.step(cursor, aspectSizing(hwnd, kAgentsMinWindowWidth, kAgentsLogicalWidth, kAgentsLogicalHeight), kMonitorClickSlop)) {
+                SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             return 0;
         }
         if (wParam & MK_LBUTTON) return 0;
@@ -6654,24 +6739,17 @@ LRESULT App::onAgents(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_LBUTTONUP: {
-        const bool wasResizing = agentsResizing_;
-        agentsDragging_ = false;
-        agentsResizing_ = false;
-        ReleaseCapture();
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        writeDword(L"AgentsX", static_cast<DWORD>(rect.left));
-        writeDword(L"AgentsY", static_cast<DWORD>(rect.top));
-        writeDword(L"AgentsWidth", static_cast<DWORD>(rect.right - rect.left));
-        if (wasResizing) {
+        const bool wasResizing = agentsDrag_.resizing();
+        const bool moved = agentsDrag_.end();
+        if (moved) saveWindowFrame(hwnd, L"AgentsFrame");
+        if (wasResizing && moved) {
             destroyAgentsBitmap();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case WM_CAPTURECHANGED:
-        agentsDragging_ = false;
-        agentsResizing_ = false;
+        agentsDrag_.cancel();
         return 0;
     case WM_RBUTTONUP:
         showTrayMenu();
@@ -6808,7 +6886,18 @@ void App::tickRowFlashes() {
 }
 
 LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == hypesuite::placeMessage()) {
+        hypesuite::applyPlace(hwnd, lParam);
+        destroyMonitorBitmap();
+        syncFloatingWindowSize();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        saveWindowFrame(hwnd, L"MonitorFrame");
+        return 0;
+    }
     switch (message) {
+    case WM_DPICHANGED:
+        rescueWindows();
+        return 0;
     case WM_CREATE: {
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, instance_, nullptr);
@@ -6831,6 +6920,8 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_PAINT: paintFloating(); return 0;
     case WM_SIZE:
+        // A new width lays the bars out again at the same text size.
+        destroyMonitorBitmap();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_SETCURSOR:
@@ -6838,11 +6929,9 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             POINT cursor{};
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
-            switch (resizeEdgeAt(cursor)) {
-            case ResizeEdge::Right: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
-            case ResizeEdge::Bottom: SetCursor(LoadCursorW(nullptr, IDC_SIZENS)); return TRUE;
-            case ResizeEdge::Corner: SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE;
-            case ResizeEdge::None: break;
+            if (const auto shape = hypesuite::cursorFor(hypesuite::edgesAt(hwnd, cursor))) {
+                SetCursor(LoadCursorW(nullptr, shape));
+                return TRUE;
             }
             if (authenticationFailedAt(cursor)) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -6852,46 +6941,23 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        GetCursorPos(&dragStart_);
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        if (const auto edge = resizeEdgeAt(point); edge != ResizeEdge::None) {
-            resizing_ = true;
-            resizeEdge_ = edge;
-            resizeCursorStart_ = dragStart_;
-            resizeStartWidth_ = rect.right - rect.left;
-        } else {
-            dragging_ = true;
-            windowStart_ = {rect.left, rect.top};
-        }
-        SetCapture(hwnd);
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        floatingDrag_.begin(hwnd, cursor, hypesuite::edgesAt(hwnd, point));
         return 0;
     }
     case WM_MOUSEMOVE: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         setActivityFocus(activityFocusAt(point));
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const int dragDx = std::abs(static_cast<int>(cursor.x - dragStart_.x));
-        const int dragDy = std::abs(static_cast<int>(cursor.y - dragStart_.y));
-        const bool pastSlop = dragDx > kMonitorClickSlop || dragDy > kMonitorClickSlop;
-        if (resizing_ && (wParam & MK_LBUTTON) && pastSlop) {
-            // The widget keeps its aspect ratio, so vertical drags are mapped back onto width.
-            const double aspect = static_cast<double>(logicalWidth_) / static_cast<double>(logicalHeight_);
-            const int dx = static_cast<int>(cursor.x - resizeCursorStart_.x);
-            const int dy = static_cast<int>(std::lround((cursor.y - resizeCursorStart_.y) * aspect));
-            int delta = dx;
-            if (resizeEdge_ == ResizeEdge::Bottom) delta = dy;
-            else if (resizeEdge_ == ResizeEdge::Corner) delta = std::abs(dx) >= std::abs(dy) ? dx : dy;
-            const int width = std::max(resizeStartWidth_ + delta, kMonitorMinWindowWidth);
-            const int height = std::max(1, static_cast<int>(std::lround(
-                static_cast<double>(logicalHeight_) * width / static_cast<double>(logicalWidth_))));
-            SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * monitorScale())));
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
-        } else if (dragging_ && (wParam & MK_LBUTTON) && pastSlop) {
-            SetWindowPos(hwnd, nullptr, windowStart_.x + cursor.x - dragStart_.x, windowStart_.y + cursor.y - dragStart_.y,
-                         0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        setMonitorHover(floatingDrag_.active() ? std::nullopt : monitorBlockAt(point));
+        if (floatingDrag_.active() && (wParam & MK_LBUTTON)) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            const int minWidth = hypesuite::roundAway(kMonitorMinWindowWidth * hypesuite::windowScale(hwnd));
+            const hypesuite::Sizing sizing{hypesuite::Kind::Content, minWidth, 1, static_cast<double>(naturalWidth_), static_cast<double>(logicalHeight_)};
+            if (const auto rect = floatingDrag_.step(cursor, sizing, kMonitorClickSlop)) {
+                SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         } else if (!(wParam & MK_LBUTTON)) {
             activateTooltip(point);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -6901,36 +6967,25 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MOUSELEAVE:
         setActivityFocus({});
+        setMonitorHover(std::nullopt);
         SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, 0);
         return 0;
     case WM_LBUTTONUP: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         setActivityFocus(activityFocusAt(point));
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const bool moved = std::abs(static_cast<int>(cursor.x - dragStart_.x)) > kMonitorClickSlop
-            || std::abs(static_cast<int>(cursor.y - dragStart_.y)) > kMonitorClickSlop;
-        const bool wasResizing = resizing_;
-        const bool click = !moved;
-        dragging_ = false;
-        resizing_ = false;
-        ReleaseCapture();
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        writeDword(L"MonitorX", rect.left);
-        writeDword(L"MonitorY", rect.top);
-        writeDword(L"MonitorWidth", static_cast<DWORD>(rect.right - rect.left));
+        const bool wasResizing = floatingDrag_.resizing();
+        const bool moved = floatingDrag_.end();
+        if (moved) saveWindowFrame(hwnd, L"MonitorFrame");
         if (wasResizing && moved) {
             destroyMonitorBitmap();
             syncFloatingWindowSize();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        if (click && !wasResizing) handleMonitorClick(point);
+        if (!moved && !wasResizing) handleMonitorClick(point);
         return 0;
     }
     case WM_CAPTURECHANGED:
-        dragging_ = false;
-        resizing_ = false;
+        floatingDrag_.cancel();
         return 0;
     case WM_LBUTTONDBLCLK: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -7380,6 +7435,7 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         case IdTrayAgents: toggleAgents(); break;
         case IdTrayRefresh: refresh(true); break;
         case IdTrayOptions: showOptions(); break;
+        case IdTrayAutoTile: hypesuite::autoTile(menuPoint_); break;
         case IdTrayQuit:
             persistGoogleClientSecretField();
             DestroyWindow(hwnd);
@@ -7400,7 +7456,16 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             startAgentScan(false);
         }
         return 0;
+    case WM_DISPLAYCHANGE:
+        rescueWindows();
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA) rescueWindows();
+        break;
     case WM_DESTROY: {
+        saveWindowFrame(floatingWindow_, L"MonitorFrame");
+        saveWindowFrame(activityWindow_, L"ActivityFrame");
+        saveWindowFrame(agentsWindow_, L"AgentsFrame");
         // The worker threads are joined after the message loop ends, which can take as long as a network read. No
         // window may outlive the loop, or it sits on screen unresponsive until they finish.
         if (floatingWindow_) {

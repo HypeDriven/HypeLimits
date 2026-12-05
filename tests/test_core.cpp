@@ -1,5 +1,6 @@
 #include "activity_history.hpp"
 #include "alert_engine.hpp"
+#include "hype_suite.hpp"
 #include "model.hpp"
 #include "provider_parsing.hpp"
 #include "running_agents.hpp"
@@ -1204,6 +1205,83 @@ void testRunningAgents() {
     fs::remove_all(root, error);
 }
 
+namespace suite_vectors {
+using namespace hypesuite;
+#include "hype_suite_vectors.inc"
+} // namespace suite_vectors
+
+void testHypeSuite() {
+    using namespace hypesuite;
+    const auto show = [](const Rect& r) { return std::format("[{}, {}, {}, {}]", r.left, r.top, r.right, r.bottom); };
+    for (const auto& vector : suite_vectors::kLayoutVectors) {
+        const auto rects = layout(vector.area, vector.tiles);
+        std::string got;
+        for (const auto& rect : rects) got += show(rect);
+        check(rects == vector.expect, std::format("suite layout matches the reference: {} (got {})", vector.name, got));
+    }
+    for (const auto& vector : suite_vectors::kSnapVectors) {
+        const Rect got = vector.resize ? snapResize(vector.rect, vector.edges, vector.peers, vector.work, vector.threshold)
+                                       : snapMove(vector.rect, vector.peers, vector.work, vector.threshold);
+        check(got == vector.expect, std::format("suite snap matches the reference: {} (got {})", vector.name, show(got)));
+    }
+    for (const auto& vector : suite_vectors::kPlaceVectors) {
+        check(packPlace(vector.rect) == vector.lparam, "a Place rect packs as the reference does");
+        check(unpackPlace(vector.lparam) == vector.rect, "a Place lParam unpacks to its rect");
+    }
+    check(roundAway(2.5) == 3 && roundAway(-2.5) == -3, "rounding is half away from zero");
+    check(blend(color::surface, color::accent, 0.0) == color::surface && blend(0x000000, 0xffffff, 0.5) == 0x808080,
+          "blending mixes each channel");
+
+    // Interactive sizing.
+    const Rect work{0, 0, 1920, 1040};
+    const Sizing aspect{Kind::Aspect, 100, 50, 200, 100};
+    const Rect start{100, 100, 300, 200};
+    check(dragFrame(start, Edges{false, false, true, false}, 40, 0, aspect, {}, work, 10, false) == Rect{100, 100, 340, 220},
+          "an aspect window dragged by its right edge grows its height to match");
+    check(dragFrame(start, Edges{true, true, false, false}, -20, 0, aspect, {}, work, 10, false) == Rect{80, 90, 300, 200},
+          "an aspect window dragged by its top-left corner keeps its bottom-right corner");
+    check(dragFrame(start, Edges{false, false, false, true}, 0, -500, aspect, {}, work, 10, false) == Rect{100, 100, 200, 150},
+          "an aspect window stops at its minimum");
+    const Rect peer{345, 0, 600, 600};
+    check(dragFrame(start, Edges{false, false, true, false}, 40, 0, aspect, std::vector<Rect>{peer}, work, 10, true) == Rect{100, 100, 345, 223},
+          "an aspect window snaps its dragged edge and derives its height");
+    const Sizing content{Kind::Content, 100, 1, 200, 100};
+    check(dragFrame(start, Edges{false, false, true, true}, 30, 80, content, {}, work, 10, false) == Rect{100, 100, 330, 200},
+          "a content window keeps its height while resized");
+    const Sizing loose{Kind::Free, 50, 50, 1, 1};
+    check(dragFrame(start, Edges{true, false, false, false}, 190, 0, loose, {}, work, 10, false) == Rect{250, 100, 300, 200},
+          "a free window keeps its right edge at the minimum width");
+    check(dragFrame(start, {}, 5, 3, loose, {}, Rect{0, 0, 1920, 1040}, 10, false) == Rect{105, 103, 305, 203}, "a move without snapping is exact");
+
+    // Saved frames.
+    const std::vector<Monitor> screens{
+        {L"\\\\.\\DISPLAY1", Rect{0, 0, 1920, 1080}, Rect{0, 0, 1920, 1040}, 1.0, true},
+        {L"\\\\.\\DISPLAY2", Rect{1920, 0, 5760, 2160}, Rect{1920, 0, 5760, 2100}, 2.0, false},
+    };
+    const auto saved = saveFrame(Rect{2000, 100, 2400, 500}, screens);
+    check(saved.left == 1000 && saved.width == 200 && saved.device == L"\\\\.\\DISPLAY2", "a frame saves in its monitor's logical pixels");
+    check(parseFrame(formatFrame(saved)).has_value() && parseFrame(formatFrame(saved))->device == saved.device, "a saved frame round-trips");
+    check(!parseFrame(L"1,2,x,4,D") && !parseFrame(L"1,2,0,4,D"), "a malformed saved frame is ignored");
+    check(restoreFrame(saved, screens) == Rect{2000, 100, 2400, 500}, "a frame restores on its monitor at its scale");
+    auto moved = saved;
+    moved.device = L"\\\\.\\DISPLAY9";
+    check(restoreFrame(moved, screens) == Rect{1000, 50, 1200, 250}, "a frame whose monitor is gone uses the first monitor holding its center at that scale");
+    const SavedFrame lost{9000, 9000, 3000, 300, L"\\\\.\\DISPLAY1"};
+    check(restoreFrame(lost, screens) == Rect{0, 370, 1920, 670}, "an off-screen frame shrinks to fit and centers on the primary work area");
+    {
+        // At 150% a frame must come back on the same physical pixels, however often it is saved.
+        const std::vector<Monitor> fractional{{L"\\\\.\\DISPLAY1", Rect{0, 0, 2880, 1620}, Rect{0, 0, 2880, 1560}, 1.5, true}};
+        const Rect tiled{1003, 17, 1403, 523};
+        Rect at = tiled;
+        for (int cycle = 0; cycle < 3; ++cycle) at = restoreFrame(*parseFrame(formatFrame(saveFrame(at, fractional))), fractional);
+        check(at == tiled, "a frame at a fractional scale does not drift across saves");
+        check(formatFrame(SavedFrame{668.667, -2, 266.5, 10, L"D"}) == L"668.667,-2,266.5,10,D", "saved frames keep up to 3 decimals");
+        check(parseFrame(L"100,200,300,400,D").has_value() && parseFrame(L"100,200,300,400,D")->width == 300, "whole-pixel frames still parse");
+    }
+    check(centerOnAnyMonitor(Rect{1900, 0, 2000, 100}, screens) && !centerOnAnyMonitor(Rect{-500, 0, -100, 100}, screens),
+          "a center off every monitor is noticed");
+}
+
 void testAgentHistory() {
     using namespace std::chrono_literals;
     const TimePoint base{std::chrono::seconds{1'800'000'000}};
@@ -2151,6 +2229,7 @@ int main() {
 
     testActivityHistory();
     testRunningAgents();
+    testHypeSuite();
     testAgentHistory();
 
     if (failures == 0) {

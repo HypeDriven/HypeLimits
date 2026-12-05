@@ -14,9 +14,14 @@ add_library(hypelimits_core
     src/token_sync.cpp
     src/activity_history.cpp
     src/running_agents.cpp
+    src/hype_suite.cpp
 )
 target_include_directories(hypelimits_core PUBLIC src)
 target_compile_features(hypelimits_core PUBLIC cxx_std_20)
+if(WIN32)
+    # hype_suite.cpp's window half.
+    target_link_libraries(hypelimits_core PUBLIC user32 gdi32 comctl32 dwmapi)
+endif()
 
 if(MSVC)
     target_compile_options(hypelimits_core PRIVATE /W4 /permissive- /utf-8)
