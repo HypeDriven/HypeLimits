@@ -648,38 +648,57 @@ bool googleOauthChar(unsigned char ch) {
 void scanAntigravityBinary(std::string_view bytes, AntigravityBinaryScan& found) {
     constexpr std::string_view kSecretMarker = "generateContentGOCSPX-";
     constexpr std::string_view kClientSuffix = ".apps.googleusercontent.com";
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        if (found.secret.empty() && i + kSecretMarker.size() + 28 <= bytes.size() &&
-            bytes.substr(i, kSecretMarker.size()) == kSecretMarker) {
-            const auto body = bytes.substr(i + kSecretMarker.size(), 28);
-            if (std::ranges::all_of(body, [](char ch) { return googleOauthChar(static_cast<unsigned char>(ch)); })) {
-                found.secret = "GOCSPX-";
-                found.secret.append(body);
+    if (found.secret.empty()) {
+        std::size_t pos = 0;
+        while ((pos = bytes.find(kSecretMarker, pos)) != std::string_view::npos) {
+            if (pos + kSecretMarker.size() + 28 <= bytes.size()) {
+                const auto body = bytes.substr(pos + kSecretMarker.size(), 28);
+                if (std::ranges::all_of(body, [](char ch) { return googleOauthChar(static_cast<unsigned char>(ch)); })) {
+                    found.secret = "GOCSPX-";
+                    found.secret.append(body);
+                    break;
+                }
             }
-        }
-        if (i + kClientSuffix.size() <= bytes.size() && bytes.substr(i, kClientSuffix.size()) == kClientSuffix) {
-            std::size_t begin = i;
-            while (begin > 0 && googleOauthChar(static_cast<unsigned char>(bytes[begin - 1]))) --begin;
-            const auto body = bytes.substr(begin, i - begin);
-            const auto hyphen = body.rfind('-');
-            if (hyphen == std::string_view::npos || hyphen < 6) continue;
-            std::size_t project = hyphen;
-            while (project > 0 && bytes[begin + project - 1] >= '0' && bytes[begin + project - 1] <= '9') --project;
-            if (hyphen - project < 6 || body.size() < hyphen + 9) continue;
-            const auto id = std::string(body.substr(project)) + std::string(kClientSuffix);
-            if (std::ranges::find(found.clientIds, id) == found.clientIds.end()) found.clientIds.push_back(id);
+            pos += kSecretMarker.size();
         }
     }
+    std::size_t pos = 0;
+    while ((pos = bytes.find(kClientSuffix, pos)) != std::string_view::npos) {
+        std::size_t begin = pos;
+        while (begin > 0 && googleOauthChar(static_cast<unsigned char>(bytes[begin - 1]))) --begin;
+        const auto body = bytes.substr(begin, pos - begin);
+        const auto hyphen = body.rfind('-');
+        if (hyphen != std::string_view::npos && hyphen >= 6) {
+            std::size_t project = hyphen;
+            while (project > 0 && bytes[begin + project - 1] >= '0' && bytes[begin + project - 1] <= '9') --project;
+            if (hyphen - project >= 6 && body.size() >= hyphen + 9) {
+                const auto id = std::string(body.substr(project)) + std::string(kClientSuffix);
+                if (std::ranges::find(found.clientIds, id) == found.clientIds.end()) found.clientIds.push_back(id);
+            }
+        }
+        pos += kClientSuffix.size();
+    }
+}
+
+std::vector<AntigravityBinaryClient> antigravityClientsFromScan(const AntigravityBinaryScan& found) {
+    if (found.secret.empty()) return {};
+    std::vector<AntigravityBinaryClient> clients;
+    clients.reserve(found.clientIds.size());
+    // Put agy's consumer desktop client first so browser sign-in pairs it with the consumer secret
+    // instead of another client ID that happens to sort earlier in the binary.
+    for (const auto& id : found.clientIds) {
+        if (id == kAntigravityDesktopClientId) clients.push_back({id, found.secret});
+    }
+    for (const auto& id : found.clientIds) {
+        if (id != kAntigravityDesktopClientId) clients.push_back({id, found.secret});
+    }
+    return clients;
 }
 
 std::vector<AntigravityBinaryClient> antigravityClientsInBinary(std::string_view bytes) {
     AntigravityBinaryScan found;
     scanAntigravityBinary(bytes, found);
-    if (found.secret.empty()) return {};
-    std::vector<AntigravityBinaryClient> clients;
-    clients.reserve(found.clientIds.size());
-    for (const auto& id : found.clientIds) clients.push_back({id, found.secret});
-    return clients;
+    return antigravityClientsFromScan(found);
 }
 
 std::string mergeCliCredentialJson(CliCredentialFormat format, std::string_view existingJson, const TokenRecord& winner) {

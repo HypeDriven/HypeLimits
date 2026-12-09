@@ -1695,9 +1695,23 @@ std::wstring kimiUsageHeaders() {
         computer, computer);
 }
 
+constexpr char kGoogleClientId[] = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+constexpr char kGoogleScopes[] =
+    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+constexpr char kAntigravityScopes[] =
+    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile "
+    "https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+
 struct AntigravityOAuthClient {
     std::string id;
     std::string secret;
+};
+
+struct GoogleOAuthConfig {
+    std::string clientId;
+    std::string clientSecret;
+    std::string scopes;
+    bool fromAgy{false};
 };
 
 // The desktop client id and secret ship inside the agy binary. Keep them out of the repo.
@@ -1710,7 +1724,7 @@ std::vector<AntigravityOAuthClient> clientsFromAgyBinary(const std::wstring& pat
     // The tail must be declared before the lambda that captures it: MSVC rejects a use before the local exists.
     std::string window;
     AntigravityBinaryScan found;
-    char buffer[64 * 1024];
+    std::vector<char> buffer(1024 * 1024);
     const auto scan = [&](bool final) {
         scanAntigravityBinary(window, found);
         if (!final && window.size() > 200) {
@@ -1720,21 +1734,29 @@ std::vector<AntigravityOAuthClient> clientsFromAgyBinary(const std::wstring& pat
         }
     };
     DWORD read = 0;
-    while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
-        window.append(buffer, read);
+    while (ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) && read > 0) {
+        window.append(buffer.data(), read);
         scan(false);
     }
     CloseHandle(file);
     scan(true);
+    SecureZeroMemory(buffer.data(), buffer.size());
     SecureZeroMemory(window.data(), window.size());
-    if (found.secret.empty()) return {};
+    auto ordered = antigravityClientsFromScan(found);
+    if (!found.secret.empty()) SecureZeroMemory(found.secret.data(), found.secret.size());
     std::vector<AntigravityOAuthClient> clients;
-    for (const auto& id : found.clientIds) clients.push_back({id, found.secret});
-    SecureZeroMemory(found.secret.data(), found.secret.size());
+    clients.reserve(ordered.size());
+    for (auto& client : ordered) clients.push_back({std::move(client.id), std::move(client.secret)});
     return clients;
 }
 
 std::vector<AntigravityOAuthClient> discoverAntigravityOAuthClients() {
+    static std::mutex cacheMutex;
+    static std::vector<AntigravityOAuthClient> cachedClients;
+    {
+        std::lock_guard lock(cacheMutex);
+        if (!cachedClients.empty()) return cachedClients;
+    }
     std::vector<std::wstring> paths;
     const auto cached = cachedWslHomes();
     const auto homes = cached->empty() ? discoverWslHomes() : *cached;
@@ -1743,6 +1765,8 @@ std::vector<AntigravityOAuthClient> discoverAntigravityOAuthClients() {
         paths.push_back(L"\\\\wsl.localhost\\" + distro + L"\\usr\\local\\bin\\agy");
         paths.push_back(L"\\\\wsl$\\" + distro + L"\\usr\\local\\bin\\agy");
     }
+    const auto profile = userProfile();
+    if (!profile.empty()) paths.push_back(profile + L"\\.local\\bin\\agy.exe");
     wchar_t localAppData[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
         paths.push_back(std::wstring(localAppData) + L"\\agy\\agy.exe");
@@ -1753,23 +1777,73 @@ std::vector<AntigravityOAuthClient> discoverAntigravityOAuthClients() {
         clients.insert(clients.end(), found.begin(), found.end());
         if (!clients.empty()) break;
     }
+    if (!clients.empty()) {
+        std::lock_guard lock(cacheMutex);
+        if (cachedClients.empty()) cachedClients = clients;
+    }
     return clients;
 }
 
+std::optional<GoogleOAuthConfig> resolveGoogleSignInConfig() {
+    auto clients = discoverAntigravityOAuthClients();
+    if (!clients.empty()) {
+        GoogleOAuthConfig config{clients.front().id, clients.front().secret, kAntigravityScopes, true};
+        for (auto& client : clients) {
+            if (!client.secret.empty()) SecureZeroMemory(client.secret.data(), client.secret.size());
+        }
+        return config;
+    }
+    auto secret = loadGoogleClientSecret();
+    if (!secret.empty()) return GoogleOAuthConfig{kGoogleClientId, std::move(secret), kGoogleScopes, false};
+    return std::nullopt;
+}
+
+bool hasGoogleSignInClient() {
+    auto config = resolveGoogleSignInConfig();
+    if (!config) return false;
+    SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
+    return true;
+}
+
 HttpResponse refreshAntigravityToken(const std::string& refreshToken) {
+    static std::mutex chosenMutex;
     static std::optional<AntigravityOAuthClient> chosen;
-    const auto clients = chosen ? std::vector<AntigravityOAuthClient>{*chosen} : discoverAntigravityOAuthClients();
+    std::vector<AntigravityOAuthClient> clients;
+    {
+        std::lock_guard lock(chosenMutex);
+        if (chosen) clients.push_back(*chosen);
+    }
+    auto appendUnique = [&](AntigravityOAuthClient client) {
+        const bool exists = std::ranges::any_of(clients, [&](const AntigravityOAuthClient& existing) {
+            return existing.id == client.id && existing.secret == client.secret;
+        });
+        if (!exists) clients.push_back(std::move(client));
+        else if (!client.secret.empty()) SecureZeroMemory(client.secret.data(), client.secret.size());
+    };
+    for (auto& client : discoverAntigravityOAuthClients()) appendUnique(std::move(client));
+    if (auto secret = loadGoogleClientSecret(); !secret.empty()) {
+        appendUnique({kGoogleClientId, std::move(secret)});
+    }
+    HttpResponse succeeded;
     for (const auto& client : clients) {
-        const std::string body = "grant_type=refresh_token&refresh_token=" + urlEncode(refreshToken) +
-                                 "&client_id=" + urlEncode(client.id) +
-                                 "&client_secret=" + urlEncode(client.secret);
+        std::string body = "grant_type=refresh_token&refresh_token=" + urlEncode(refreshToken) +
+                           "&client_id=" + urlEncode(client.id) +
+                           "&client_secret=" + urlEncode(client.secret);
         HttpResponse response = httpsPost(L"oauth2.googleapis.com", L"/token", body, L"Content-Type: application/x-www-form-urlencoded\r\n");
+        SecureZeroMemory(body.data(), body.size());
         if (response.status == 200 && jsonString(response.body, "access_token")) {
-            chosen = client;
-            return response;
+            {
+                std::lock_guard lock(chosenMutex);
+                chosen = client;
+            }
+            succeeded = std::move(response);
+            break;
         }
     }
-    return {};
+    for (auto& client : clients) {
+        if (!client.secret.empty()) SecureZeroMemory(client.secret.data(), client.secret.size());
+    }
+    return succeeded;
 }
 
 // A rejected refresh token is stale (rotated elsewhere). Retrying it only invites the provider to revoke the
@@ -2087,10 +2161,6 @@ bool runGrokOAuth(HWND parent, AuthMaterial& auth) {
     return waitForDeviceApproval(parent, wide(*userCode), wide(verify.value_or("https://auth.x.ai/oauth2/device")), poll, auth);
 }
 
-constexpr char kGoogleClientId[] = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
-constexpr char kGoogleScopes[] =
-    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
-
 void sendLoopbackPage(SOCKET client, int status, std::string_view message) {
     const std::string page = std::format(
         "<!doctype html><meta charset=\"utf-8\"><title>HypeLimits</title>"
@@ -2101,13 +2171,13 @@ void sendLoopbackPage(SOCKET client, int status, std::string_view message) {
     send(client, response.data(), static_cast<int>(response.size()), 0);
 }
 
-// Gemini CLI's installed-app login: browser PKCE with a redirect to a one-shot listener on 127.0.0.1.
+// Antigravity (or Gemini CLI fallback) installed-app login: browser PKCE with a one-shot listener on 127.0.0.1.
 bool runGoogleOAuth(HWND parent, AuthMaterial& auth) {
-    auto secret = loadGoogleClientSecret();
-    if (secret.empty()) return false;
+    auto config = resolveGoogleSignInConfig();
+    if (!config) return false;
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        SecureZeroMemory(secret.data(), secret.size());
+        SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
         return false;
     }
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -2123,7 +2193,7 @@ bool runGoogleOAuth(HWND parent, AuthMaterial& auth) {
         listen(listener, 4) != 0 || getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
         if (listener != INVALID_SOCKET) closesocket(listener);
         WSACleanup();
-        SecureZeroMemory(secret.data(), secret.size());
+        SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
         return false;
     }
     u_long nonBlocking = 1;
@@ -2133,8 +2203,8 @@ bool runGoogleOAuth(HWND parent, AuthMaterial& auth) {
     const std::string challenge = sha256Url(verifier);
     const std::string expectedState = randomUrlToken(32);
     const std::string redirect = std::format("http://127.0.0.1:{}/oauth2callback", ntohs(addr.sin_port));
-    const std::string url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + urlEncode(kGoogleClientId) +
-                            "&redirect_uri=" + urlEncode(redirect) + "&response_type=code&scope=" + urlEncode(kGoogleScopes) +
+    const std::string url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + urlEncode(config->clientId) +
+                            "&redirect_uri=" + urlEncode(redirect) + "&response_type=code&scope=" + urlEncode(config->scopes) +
                             "&access_type=offline&prompt=consent&code_challenge=" + challenge +
                             "&code_challenge_method=S256&state=" + expectedState;
 
@@ -2207,18 +2277,19 @@ bool runGoogleOAuth(HWND parent, AuthMaterial& auth) {
     bool ok = false;
     if (!state.failed && !state.code.empty()) {
         std::string body = "grant_type=authorization_code&code=" + urlEncode(state.code) +
-                           "&redirect_uri=" + urlEncode(redirect) + "&client_id=" + urlEncode(kGoogleClientId) +
-                           "&client_secret=" + urlEncode(secret) + "&code_verifier=" + urlEncode(verifier);
+                           "&redirect_uri=" + urlEncode(redirect) + "&client_id=" + urlEncode(config->clientId) +
+                           "&client_secret=" + urlEncode(config->clientSecret) + "&code_verifier=" + urlEncode(verifier);
         auto response = httpsPost(L"oauth2.googleapis.com", L"/token", body, L"Content-Type: application/x-www-form-urlencoded\r\n");
         SecureZeroMemory(body.data(), body.size());
         if (response.status == 200 && jsonString(response.body, "access_token")) {
             applyTokenResponse(auth, response.body);
+            auth.antigravityCli = config->fromAgy;
             ok = !auth.token.empty();
         }
         SecureZeroMemory(response.body.data(), response.body.size());
     }
     SecureZeroMemory(state.code.data(), state.code.size());
-    SecureZeroMemory(secret.data(), secret.size());
+    SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
     return ok;
 }
 
@@ -2478,10 +2549,10 @@ bool autoRunOfficialSignIn(HWND parent, std::wstring_view id, AuthMaterial& auth
         return waitForDeviceApprovalSilent(parent, wide(verify.value_or("https://auth.x.ai/oauth2/device")), poll, auth, cookies);
     }
     if (id == L"antigravity") {
-        auto secret = loadGoogleClientSecret();
-        if (secret.empty()) return false;
-        const std::string startBody = "client_id=" + urlEncode("681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com") +
-                                      "&scope=" + urlEncode("https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile");
+        auto config = resolveGoogleSignInConfig();
+        if (!config) return false;
+        const std::string startBody = "client_id=" + urlEncode(config->clientId) +
+                                      "&scope=" + urlEncode(config->scopes);
         const auto started = httpsPost(L"oauth2.googleapis.com", L"/device/code", startBody,
                                        L"Content-Type: application/x-www-form-urlencoded\r\n");
         const auto device = jsonString(started.body, "device_code");
@@ -2489,7 +2560,7 @@ bool autoRunOfficialSignIn(HWND parent, std::wstring_view id, AuthMaterial& auth
         auto verify = jsonString(started.body, "verification_url");
         if (!verify) verify = jsonString(started.body, "verification_uri");
         if (started.status != 200 || !device || !userCode) {
-            SecureZeroMemory(secret.data(), secret.size());
+            SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
             return false;
         }
         DevicePoll poll;
@@ -2497,9 +2568,9 @@ bool autoRunOfficialSignIn(HWND parent, std::wstring_view id, AuthMaterial& auth
         poll.path = L"/token";
         poll.body = "grant_type=" + urlEncode("urn:ietf:params:oauth:grant-type:device_code") +
                     "&device_code=" + urlEncode(*device) +
-                    "&client_id=" + urlEncode("681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com") +
-                    "&client_secret=" + urlEncode(secret);
-        SecureZeroMemory(secret.data(), secret.size());
+                    "&client_id=" + urlEncode(config->clientId) +
+                    "&client_secret=" + urlEncode(config->clientSecret);
+        SecureZeroMemory(config->clientSecret.data(), config->clientSecret.size());
         if (const auto interval = jsonNumber(started.body, "interval")) poll.intervalMs = std::max(1000, static_cast<int>(*interval * 1000.0));
         poll.complete = [](const HttpResponse& response, AuthMaterial& out) {
             if (response.status != 200 || !jsonString(response.body, "access_token")) return false;
@@ -3879,7 +3950,7 @@ void App::createProviders() {
          L"A Grok CLI login fetches SuperGrok usage from cli-chat-proxy billing. A Management API key fetches prepaid API credit.",
          {MetricKind::Session, MetricKind::Weekly, MetricKind::ApiCredit}},
         {L"antigravity", L"Google Antigravity", L"https://antigravity.google/",
-         L"Connect with the Antigravity or Gemini CLI Google login. Paste the Google OAuth client secret on this tab before in-app Google sign-in; it is stored in Windows Credential Manager. HypeLimits uses Cloud Code Assist loadCodeAssist and fetchAvailableModels.",
+         L"Connect with Google sign-in or the Antigravity CLI (agy) login. HypeLimits reads the desktop OAuth client automatically from an installed agy binary; the Google OAuth client secret field below is only needed if agy is not installed. HypeLimits uses Cloud Code Assist loadCodeAssist and fetchAvailableModels.",
          {MetricKind::Session, MetricKind::Weekly, MetricKind::ApiCredit}},
     };
     for (auto& definition : definitions) {
@@ -4210,8 +4281,8 @@ void App::syncGoogleSecretControls() {
     ShowWindow(googleSecret_, show ? SW_SHOW : SW_HIDE);
     if (!show) return;
     SetWindowTextW(googleSecretLabel_, googleClientSecretConfigured()
-        ? L"Google OAuth client secret (saved — paste a new value to replace)"
-        : L"Google OAuth client secret (required for Google sign-in and token refresh)");
+        ? L"Google OAuth client secret (saved — optional fallback when agy is not installed; paste to replace)"
+        : L"Google OAuth client secret (optional — only needed if agy is not installed)");
 }
 
 void App::persistGoogleClientSecretField() {
@@ -5693,10 +5764,10 @@ void App::connectProvider() {
         return;
     }
     if (chosen == kSignIn) {
-        if (provider.definition.id == L"antigravity" && !googleClientSecretConfigured()) {
+        if (provider.definition.id == L"antigravity" && !hasGoogleSignInClient()) {
             showOptions(selectedProvider_);
             MessageBoxW(optionsWindow_,
-                L"Paste the Google OAuth client secret on this tab first. It is stored in Windows Credential Manager and is required for in-app Google sign-in and token refresh.",
+                L"HypeLimits could not find an installed Antigravity CLI (agy) to read Google's desktop OAuth client automatically. Install agy, or paste a Google OAuth client secret on this tab first.",
                 kAppName, MB_ICONWARNING);
             return;
         }

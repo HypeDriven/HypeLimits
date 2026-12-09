@@ -78,7 +78,12 @@ struct AntigravityBinaryScan {
     std::vector<std::string> clientIds;
 };
 
+// Public desktop OAuth client ID for Antigravity consumer sign-in (client secret stays out of the repo).
+inline constexpr std::string_view kAntigravityDesktopClientId =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
 void scanAntigravityBinary(std::string_view bytes, AntigravityBinaryScan& found);
+[[nodiscard]] std::vector<AntigravityBinaryClient> antigravityClientsFromScan(const AntigravityBinaryScan& found);
 [[nodiscard]] std::vector<AntigravityBinaryClient> antigravityClientsInBinary(std::string_view bytes);
 
 } // namespace hypelimits

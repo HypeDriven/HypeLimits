@@ -2098,6 +2098,23 @@ int main() {
           "agy client secret is read when the next string is packed against it");
     check(antigravityClientsInBinary("generateContentGOCSPX-short cloud").empty(),
           "a short or broken agy secret is ignored");
+    const std::string multiClientBinary =
+        "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com "
+        "generateContentGOCSPX-" + packedSecret + ".sandbox.googleapis.com " +
+        std::string(kAntigravityDesktopClientId) + " "
+        "1098991175725-mdu1oe5cbbe1ckggsebobh94toiap657.apps.googleusercontent.com";
+    const auto prioritizedClients = antigravityClientsInBinary(multiClientBinary);
+    check(prioritizedClients.size() == 3 &&
+              prioritizedClients[0].id == kAntigravityDesktopClientId &&
+              prioritizedClients[0].secret == "GOCSPX-" + packedSecret,
+          "agy consumer desktop client is ordered first ahead of other client IDs in the binary");
+    AntigravityBinaryScan streamed;
+    scanAntigravityBinary("prefix generateContentGOCSPX-" + packedSecret.substr(0, 10), streamed);
+    scanAntigravityBinary("generateContentGOCSPX-" + packedSecret + " " + std::string(kAntigravityDesktopClientId), streamed);
+    const auto streamedClients = antigravityClientsFromScan(streamed);
+    check(streamedClients.size() == 1 && streamedClients[0].id == kAntigravityDesktopClientId &&
+              streamedClients[0].secret == "GOCSPX-" + packedSecret,
+          "streamed agy scan pairs the consumer client with the secret across chunks");
 
     const char* geminiExisting = R"({"access_token":"old","refresh_token":"old-r","token_type":"Bearer","scope":"keep-scope","expiry_date":1})";
     TokenRecord geminiWinner;
